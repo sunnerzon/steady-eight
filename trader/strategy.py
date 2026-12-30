@@ -187,6 +187,8 @@ def liq_distance(equity, gross_notional, maintenance):
     if gross_notional <= 0:
         return math.inf
     mm = maintenance / gross_notional
+    if mm >= 1:
+        return 0.0
     return (equity / gross_notional - mm) / (1 - mm)
 
 
@@ -210,3 +212,40 @@ def effective_gross(gross, mult, buffer=LIQ_BUFFER):
 
 def gross_cap(buffer=LIQ_BUFFER):
     return max_gross_for_buffer(buffer + LIQ_ROOM)
+
+
+# ---- live check before every opening order ----
+
+VENUE_MAX_LEVERAGE = 5
+OPEN_COST = 0.002   # fee, slippage and mark drift charged to equity in the forecast
+
+
+def maintenance_rate(tiers, notional):
+    """Half the initial margin of the size tier the whole position falls in; tiers: [(from usd, max leverage)]."""
+    leverage = min(lev for floor, lev in tiers if floor <= notional)
+    return 1 / (2 * min(VENUE_MAX_LEVERAGE, leverage))
+
+
+def modelled_maintenance(book, tiers):
+    return sum(n * maintenance_rate(tiers[c], n) for c, n in book.items())
+
+
+def distance_after(equity, book, tiers, factor, coin, add):
+    """Distance to liquidation once `add` dollars more of `coin` have filled.
+
+    book: {coin: absolute notional at mark}; factor: how much more margin the venue asks than the tiers say."""
+    after = dict(book)
+    after[coin] = after.get(coin, 0.0) + add
+    return liq_distance(equity - add * OPEN_COST, sum(after.values()), factor * modelled_maintenance(after, tiers))
+
+
+def open_room(equity, book, tiers, factor, coin, want, buffer=LIQ_BUFFER):
+    """The part of `want` dollars that still leaves the buffer and its reserve after the fill."""
+    floor = buffer + LIQ_ROOM
+    if distance_after(equity, book, tiers, factor, coin, want) >= floor:
+        return want
+    a, b = 0.0, want
+    for _ in range(30):
+        m = (a + b) / 2
+        a, b = (m, b) if distance_after(equity, book, tiers, factor, coin, m) >= floor else (a, m)
+    return a

@@ -18,6 +18,7 @@ STALE_FLATTEN = 2 * 3600  # ... for this long: close everything
 API_HALT = 10 * 60       # venue unreachable for this long: halted until it has been fine for a while
 RECOVERY = 3             # good passes in a row that end an automatic halt
 BURST, PER_MIN, KEEP = 30, 3, 4   # order allowance; KEEP is never spent on opening
+MARK_AGE = 120           # an opening order needs prices and marks no older than this
 LOST_AFTER = 60          # an order the venue still does not know after this was never accepted
 COIN_COOLDOWN = 12 * 3600
 
@@ -37,7 +38,7 @@ class Bot:
         self.began = clock()
         self.quiet_until, self.rest = 0.0, {}
         self.api_bad_since, self.good, self.refused = None, 0, 0
-        self.refused_at, self.marks_old_since = None, None
+        self.refused_at, self.marks_old_since, self.last_refusal = None, None, None
         self.unresolved = False
         self.stopping = False
         self.st = store.load() or {
@@ -353,8 +354,8 @@ class Bot:
         if st["cooldown"] != cooling:  # those closes go first; the rest waits for a fresh look
             return True
         self.decide(now, equity, held, value, fresh)
-        self.protect(equity, gross, maintenance, lim, held)
-        self.execute(now, equity, held, fresh)
+        cutting = self.protect(equity, gross, maintenance, lim, held)
+        self.execute(now, equity, held, fresh, reduce_only=cutting)
         return True
 
     def equity(self, account, positions):
@@ -372,9 +373,9 @@ class Bot:
         return self.mid.get(symbol[:-len(SUFFIX)]) or float(position["avg_cost"] if position else 0)
 
     def protect(self, equity, gross, maintenance, lim, held):
-        """Shrink every goal in proportion when liquidation comes nearer than the buffer."""
+        """Shrink every goal in proportion when liquidation comes nearer than the buffer; True if so."""
         if not gross:
-            return
+            return False
         k = S.buffer_scale(equity, gross, maintenance, lim["liq_buffer"])
         if k < 1:
             self.log("liquidation is %.1f%% away, buffer %.0f%%: cutting positions to %.0f%%" % (
@@ -382,6 +383,7 @@ class Bot:
             for s, p in held.items():
                 q, g = float(p["qty"]), self.st["goal"].get(s, 0.0)
                 self.st["goal"][s] = math.copysign(min(abs(q) * k, abs(g)), q) if q * g > 0 else 0.0
+        return k < 1
 
     # ---- decisions ----
 
@@ -443,8 +445,10 @@ class Bot:
             return None
         return self.place(symbol, "sell" if position > 0 else "buy", qty, close=True)
 
-    def execute(self, now, equity, held, fresh):
-        """Move holdings towards the goal: reductions first, then slices of at most 24% of equity."""
+    def execute(self, now, equity, held, fresh, reduce_only=False):
+        """Move holdings towards the goal: reductions, or else slices of at most 24% of equity.
+
+        A pass that reduces anything opens nothing: the next one reads and reconciles the account first."""
         goal, opens = self.st["goal"], []
         for s in set(goal) | set(held):
             if s not in self.instruments:
@@ -454,42 +458,103 @@ class Bot:
             want = dec(goal.get(s, 0.0))
             if not self.instruments[s]:
                 self.instruments.pop(s)
-                self.close(s, have, abs(have)) if have and not want else None
+                if have:
+                    reduce_only = True
+                    if not want:
+                        self.close(s, have, abs(have))
                 continue
             step = dec(self.instruments[s]["qty_increment"])
             if have and (not want or want * have < 0):
                 self.close(s, have, abs(have))
-                if want:
-                    opens.append((s, want, step))
+                reduce_only = True
             elif abs(want) < abs(have):
                 cut = ((abs(have) - abs(want)) / step).to_integral_value(ROUND_DOWN) * step
                 if float(cut) * self.price(s, held[s]) > 0.005 * equity:
                     self.close(s, have, cut)
+                    reduce_only = True
             elif want:
-                opens.append((s, want - have, step))
-        if self.st["halt"] or not fresh or self.refused >= 5 and not self.cool_off(now):
+                opens.append((s, step))
+        if reduce_only or self.st["halt"] or not fresh or self.refused >= 5 and not self.cool_off(now):
             return
-        # what is really held now decides the room that is left
-        room = S.gross_cap() * equity - sum(abs(float(p["qty"])) * self.price(p["symbol"], p) for p in self.ex.positions()) if opens and self.live else math.inf
-        for s, delta, step in opens:
-            mid, left = self.mid.get(s[:-len(SUFFIX)]), abs(delta)
-            if not mid:
-                continue
+        view = None
+        for s, step in opens:
+            coin = s[:-len(SUFFIX)]
             while not self.stopping:
-                notional = min(float(left) * mid, S.limits(self.st["target"], self.st["need0"])["order"] * equity, room)
-                qty = (dec(notional / mid) / step).to_integral_value(ROUND_DOWN) * step
-                if float(qty) * mid < 0.005 * equity or qty < dec(self.instruments[s]["min_qty"]):
-                    break
                 if self.unresolved or self.st["halt"] or self.clock() < max(self.quiet_until, self.rest.get(s, 0)) or self.live and self.allowance() < KEEP + 1:
                     break
-                order = self.place(s, "buy" if delta > 0 else "sell", qty, close=False)
-                if not self.live:
-                    left -= qty
-                    continue
-                if not order or order["status"] != "filled":
+                if self.live or not view:
+                    view, why = self.margin_view()  # afresh, and reconciled, before every order
+                    if not view:
+                        return self.no_open(why)
+                if self.clock() - self.mid_at > MARK_AGE:
+                    return self.no_open("public prices are too old")
+                if coin not in view["tiers"]:
+                    self.no_open("the margin tiers of %s are unknown" % coin)
                     break
-                left -= dec(order["filled_qty"])
-                room -= float(order["filled_qty"]) * mid
+                have, mark = view["held"].get(coin, (Decimal(0), 0.0))
+                want = dec(goal.get(s, 0.0))
+                if not want or have * want < 0 or not self.mid.get(coin):
+                    break
+                price = max(self.mid[coin], mark)
+                left = float(abs(want) - abs(have)) * price
+                ask = min(left, S.limits(self.st["target"], self.st["need0"])["order"] * view["equity"])
+                if ask < 0.005 * view["equity"]:
+                    break
+                room = S.open_room(view["equity"], view["book"], view["tiers"], view["factor"], coin, ask)
+                qty = (dec(room / price) / step).to_integral_value(ROUND_DOWN) * step
+                if room < ask:  # settle for what fits; the next decision may ask again
+                    self.no_open("only %.0f of %.0f USD of %s fits: %.1f%% to liquidation after it, %.0f%% required" % (
+                        room, ask, coin, 100 * S.distance_after(view["equity"], view["book"], view["tiers"], view["factor"], coin, ask),
+                        100 * (S.LIQ_BUFFER + S.LIQ_ROOM)))
+                    fits = float(qty) * price >= 0.005 * view["equity"]
+                    goal[s] = math.copysign(float(abs(have) + (qty if fits else 0)), want)
+                    if not fits:
+                        break
+                if qty < dec(self.instruments[s]["min_qty"]):
+                    break
+                order = self.place(s, "buy" if want > 0 else "sell", qty, close=False)
+                if self.live:
+                    if not order or order["status"] != "filled":
+                        break
+                else:  # a rehearsal has no fills to read back: carry them in the picture
+                    view["held"][coin] = (have + qty.copy_sign(want), price)
+                    view["book"][coin] = view["book"].get(coin, 0.0) + float(qty) * price
+                    view["equity"] -= float(qty) * price * S.OPEN_COST
+
+    def no_open(self, why):
+        if why != self.last_refusal:
+            self.log("not opening: " + why)
+            self.last_refusal = why
+
+    def margin_view(self):
+        """(what the venue holds right now, None), or (None, why) when any of it is unknown or inconsistent."""
+        account, positions = self.ex.account(), self.ex.positions()
+        if self.live:
+            wrong = self.reconcile(positions)
+            if wrong:
+                return None, "not reconciled: " + wrong
+        equity, last = number(account.get("equity")), self.st["last_equity"]
+        if not equity or equity <= 0 or account.get("at_cost") or last and abs(equity / last - 1) > 0.03:
+            return None, "equity is unknown or not as expected"
+        required = [number(account.get("maintenance_requirement"))] + [
+            number(d.get("maintenance_requirement")) for d in account.get("domains") or [] if d.get("domain") == "crypto_perp"]
+        if None in required:
+            return None, "the maintenance requirement is unknown"
+        tiers, held, book, now = self.market.tiers(), {}, {}, self.clock()
+        for p in positions:
+            if not dec(p["qty"]):
+                continue
+            coin, mark = p["symbol"].split("-")[0], number(p.get("mark_price"))
+            if not p["symbol"].endswith(SUFFIX) or coin not in tiers:
+                return None, "the margin tiers of %s are unknown" % p["symbol"]
+            if not mark or mark <= 0 or not p.get("marked_at") or now - parse_time(p["marked_at"]) > MARK_AGE:
+                return None, "%s has no current mark" % p["symbol"]
+            held[coin] = (dec(p["qty"]), mark)
+            book[coin] = abs(float(p["qty"])) * mark
+        if book and max(required) <= 0:
+            return None, "the maintenance requirement is unknown"
+        factor = max(1.0, max(required) / S.modelled_maintenance(book, tiers)) if book else 1.0
+        return {"equity": equity, "held": held, "book": book, "tiers": tiers, "factor": factor}, None
 
     def cool_off(self, now):
         """After five refusals in a row, wait half an hour before opening again."""
@@ -513,6 +578,15 @@ class Bot:
             if wait(CYCLE):
                 self.log("asked to stop; state saved")
                 return
+
+
+def number(x):
+    """A finite float, or None."""
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
 
 
 def parse_time(text):

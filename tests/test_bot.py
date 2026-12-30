@@ -36,6 +36,10 @@ class FakeMarket:
 
     def __init__(self, venue, clock):
         self.venue, self.clock, self.coins, self.ok = venue, clock, COINS, True
+        self.margin_tiers = {c: [(0.0, 10.0), (2e7, 5.0)] for c in COINS}
+
+    def tiers(self):
+        return self.margin_tiers
 
     def mids(self):
         if not self.ok:
@@ -61,6 +65,7 @@ class Case(unittest.TestCase):
         self.venue = Venue({"BTC": 50000, "ETH": 2000, "SOL": 100})
         self.addCleanup(self.venue.close)
         self.clock, self.lines = Clock(), []
+        self.venue.clock = self.clock
         self.store = None
         self.bot = self.start()
 
@@ -527,6 +532,152 @@ class Modes(Case):
         self.assertEqual((cfg["strategy"], cfg["adaptive"]), (choice["strategy"], choice["risk"] == "adaptive"))
         self.assertLessEqual(cfg["gross"], MAX_BASE_GROSS)
         self.assertIn(tuple(cfg["param"]), PARAMS[cfg["strategy"]])
+
+
+class OpeningGate(Case):
+    """No opening order without a fresh, complete picture of the account after its fill."""
+
+    def distance(self):
+        from trader.strategy import liq_distance
+        return liq_distance(float(self.venue.equity()), float(self.venue.gross()), float(self.venue.margin()))
+
+    def opens(self, since=0):
+        return [o for o in self.venue.orders[since:] if o["position_effect"] == "open"]
+
+    def test_higher_margin_than_assumed_limits_the_build(self):
+        self.venue.mm = B.dec("0.22")
+        self.passes(6)
+        self.assertGreater(len(self.opens()), 3)
+        self.assertGreaterEqual(self.distance(), 0.199)
+        self.assertLess(self.gross(), 2.7)
+        self.assertTrue(self.said("fits"))
+        self.assertFalse(self.said("cutting"))
+        n = len(self.venue.posts)
+        self.passes(10)
+        self.assertEqual(len(self.venue.posts), n)  # it does not keep nibbling at the edge
+
+    def test_every_single_opening_order_leaves_the_reserve(self):
+        self.venue.mm = B.dec("0.18")
+        seen, submit = [], self.bot.ex.submit
+
+        def watched(body):
+            out = submit(body)
+            seen.append(self.distance())
+            return out
+
+        self.bot.ex.submit = watched
+        self.passes(4)
+        self.assertGreater(len(seen), 5)
+        self.assertGreaterEqual(min(seen), 0.199)
+
+    def test_published_size_tier_is_applied_before_the_venue_shows_it(self):
+        self.market.margin_tiers = {c: [(0.0, 10.0), (30000.0, 1.0)] for c in COINS}  # 50% above 30k
+        self.passes(4)
+        self.venue.margin = lambda: sum(abs(q) * self.venue.prices[s] * B.dec("0.5" if abs(q) * self.venue.prices[s] >= 30000 else "0.1")
+                                        for s, (q, _) in self.venue.pos.items())
+        self.assertGreater(len(self.opens()), 1)
+        self.assertGreaterEqual(self.distance(), 0.199)
+
+    def test_a_cutting_pass_opens_nothing(self):
+        self.passes(3)
+        self.venue.mm = B.dec("0.42")
+        # room to grow is on the table in the same pass: one goal unfilled, one far above the holding
+        self.bot.st["goal"]["BTC" + P] *= 2
+        s = "SOL" + P
+        q = self.venue.pos[s][0]
+        self.bot.place(s, "buy", abs(q), True)
+        n = len(self.venue.orders)
+        self.passes(1)
+        self.assertTrue(self.said("cutting positions"))
+        self.assertGreater(len(self.venue.orders), n)
+        self.assertEqual(self.opens(n), [])
+        self.passes(6)
+        self.assertGreaterEqual(self.distance(), 0.17)
+
+    def test_cut_too_small_to_send_still_opens_nothing(self):
+        self.passes(3)
+        self.bot.protect = lambda *a: True  # the buffer rule fired, every single cut is under the minimum
+        self.bot.st["goal"]["ETH" + P] *= 1.2
+        n = len(self.venue.posts)
+        self.passes(3)
+        self.assertEqual(len(self.venue.posts), n)
+        del self.bot.protect
+        self.passes(1)
+        self.assertGreater(len(self.venue.posts), n)
+
+    def test_any_reduction_waits_for_the_next_pass(self):
+        self.passes(3)
+        self.bot.st["goal"]["BTC" + P] = 0.0
+        self.bot.st["goal"]["ETH" + P] *= 1.2
+        n = len(self.venue.orders)
+        self.passes(1)
+        self.assertEqual([o["position_effect"] for o in self.venue.orders[n:]], ["close"])
+        self.passes(1)
+        self.assertEqual({o["symbol"] for o in self.opens(n)}, {"ETH" + P})
+
+    def test_unknown_figures_stop_opening(self):
+        full = dict(self.market.margin_tiers)
+        cases = {
+            "no maintenance": lambda: self.venue.reply.update(maintenance_requirement=None),
+            "nonsense maintenance": lambda: self.venue.reply.update(maintenance_requirement="NaN"),
+            "zero maintenance with a book": lambda: self.venue.reply.update(maintenance_requirement="0"),
+            "unknown domain margin": lambda: self.venue.reply.update(domains=[{"domain": "crypto_perp"}]),
+            "positions at cost": lambda: self.venue.reply.update(at_cost=True),
+            "no mark time": lambda: self.venue.position_reply.update(marked_at=None),
+            "old mark": lambda: self.venue.position_reply.update(marked_at="2026-12-30T17:00:00Z"),
+            "no mark": lambda: self.venue.position_reply.update(mark_price=None),
+            "no tiers": lambda: setattr(self.market, "margin_tiers", {}),
+        }
+        self.venue.faults = [None, None, "429"]  # a small book, with a goal still ahead of it
+        self.passes(1)
+        n = len(self.venue.posts)
+        for name, spoil in cases.items():
+            with self.subTest(name):
+                spoil()
+                self.passes(1)
+                self.assertEqual(len(self.venue.posts), n)
+                self.assertTrue(self.said("not opening") or name == "no mark")
+                self.venue.reply, self.venue.position_reply, self.market.margin_tiers = {}, {}, full
+        self.passes(4)
+        self.assertGreater(self.gross(), 2.7)
+
+    def test_published_tiers_are_read_or_unknown(self):
+        from trader.market import Market
+        m = Market(["BTC", "XYZ", "SOL"])
+        m._hl = lambda *a: {"no": "tables"}
+        self.assertEqual(m.tiers(), {})
+        m._hl = lambda *a: {"universe": [{"name": "BTC", "maxLeverage": 40, "marginTableId": 56}, {"name": "SOL", "maxLeverage": 3, "marginTableId": 3}],
+                            "marginTables": [[56, {"marginTiers": [{"lowerBound": "0.0", "maxLeverage": 40}, {"lowerBound": "150000000.0", "maxLeverage": 20}]}]]}
+        self.assertEqual(m.tiers(), {"BTC": [(0.0, 40.0), (1.5e8, 20.0)], "SOL": [(0.0, 3.0)]})
+
+    def test_flat_account_without_maintenance_field_stays_flat(self):
+        self.venue.reply = {"maintenance_requirement": None}
+        self.passes(3)
+        self.assertEqual(self.venue.posts, [])
+
+    def test_restart_reconciles_before_opening(self):
+        self.venue.faults = [None, None, "429"]
+        self.passes(1)
+        self.bot = self.start()
+        calls = []
+        reconcile, submit = self.bot.reconcile, self.bot.ex.submit
+        self.bot.reconcile = lambda p: calls.append("reconcile") or reconcile(p)
+        self.bot.ex.submit = lambda b: calls.append("send") or submit(b)
+        self.passes(1)
+        self.assertGreater(calls.count("send"), 3)
+        for i, c in enumerate(calls):  # the pass's own check first, then one before each order
+            if c == "send":
+                self.assertEqual(calls[i - 1], "reconcile")
+
+    def test_restart_with_a_foreign_position_opens_nothing(self):
+        self.venue.faults = [None, None, "429"]
+        self.passes(1)
+        self.venue.pos["SOL" + P] = (B.dec("-10"), B.dec("100"))
+        n = len(self.venue.orders)
+        self.bot = self.start()
+        self.passes(3)
+        self.assertEqual(self.bot.st["halt"]["kind"], "reconciliation")
+        self.assertEqual(self.opens(n), [])
 
 
 class Program(Case):

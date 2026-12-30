@@ -8,18 +8,21 @@ class PaperExchange:
     def __init__(self, cash, market, clock=time.time):
         self.cash, self.market, self.clock = cash, market, clock
         self.pos, self._fills, self._orders, self.seq = {}, [], {}, 0
+        self.last, self.read_at = {}, 0.0
 
     def _mid(self, symbol):
         return self.last[symbol.split("-")[0]]
 
     def account(self):
-        self.last = self.market.mids()
+        if self.clock() - self.read_at > 10:
+            self.last, self.read_at = self.market.mids(), self.clock()
         eq = self.cash + sum(q * (self._mid(s) - c) for s, (q, c) in self.pos.items())
         gross = sum(abs(q) * self._mid(s) for s, (q, c) in self.pos.items())
         return {"equity": str(eq), "maintenance_requirement": str(gross * 0.1)}
 
     def positions(self):
-        return [{"symbol": s, "asset_class": "crypto", "qty": repr(q), "avg_cost": str(c), "mark_price": str(self._mid(s))} for s, (q, c) in self.pos.items()]
+        return [{"symbol": s, "asset_class": "crypto", "qty": repr(q), "avg_cost": str(c), "mark_price": str(self._mid(s)),
+                 "marked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.read_at))} for s, (q, c) in self.pos.items()]
 
     def fills(self, after=0):
         return [f for f in self._fills if f["seq"] > after]

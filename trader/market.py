@@ -13,6 +13,7 @@ BN = "https://fapi.binance.com/fapi/v1/"
 class Market:
     def __init__(self, coins, http=None, clock=time.time):
         self.coins, self.http, self.clock = coins, http or Http(timeout=4), clock
+        self._tiers = {}
 
     def _hl(self, body, budget=15):
         status, _, out = self.http.request("POST", HL, body=body, attempts=30, pause=0.3, budget=budget)
@@ -34,6 +35,26 @@ class Market:
         except (NetError, ValueError, TypeError):
             raw = {r["symbol"]: float(r["price"]) for r in self._bn("ticker/price", 8)}
             return {c: raw[c + "USDT"] for c in self.coins if c + "USDT" in raw}
+
+    def tiers(self):
+        """{coin: [(position size from, max leverage)]}, the venue's published margin tiers.
+
+        Kept once read (they change rarely); empty while unknown."""
+        if not self._tiers:
+            try:
+                raw = self._hl({"type": "meta"})
+                tables = dict(raw["marginTables"])
+                out = {}
+                for u in raw["universe"]:
+                    if u["name"] in self.coins:
+                        table = tables.get(u.get("marginTableId"))
+                        rows = [(float(t["lowerBound"]), float(t["maxLeverage"])) for t in table["marginTiers"]] if table else [(0.0, float(u["maxLeverage"]))]
+                        if rows[0][0] == 0 and all(lev > 0 for _, lev in rows):
+                            out[u["name"]] = rows
+                self._tiers = out
+            except (NetError, KeyError, ValueError, TypeError, IndexError):
+                pass
+        return self._tiers
 
     def _candles(self, coin, end):
         start = end - BARS * HOUR

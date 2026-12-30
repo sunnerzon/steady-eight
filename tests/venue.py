@@ -1,6 +1,7 @@
 """A local HTTP server that behaves like predicted.gg's order interface, with faults on demand."""
 import json
 import threading
+import time
 import urllib.parse
 from decimal import Decimal as D
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,7 +19,8 @@ class Venue:
         self.cash, self.pos, self.orders, self.fills, self.seq = D(cash), {}, [], [], 0
         self.faults, self.posts, self.down, self.mm, self.reply = [], [], False, D("0.1"), {}
         self.lock = threading.RLock()
-        self.on_post = lambda: None
+        self.on_post, self.clock, self.position_reply = lambda: None, time.time, {}
+        self.margin = lambda: self.gross() * self.mm
         venue = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -109,9 +111,10 @@ class Venue:
         if method == "POST":
             return self.post(body)
         if u.path == "/v1/account":
-            return 200, {"equity": str(self.equity()), "maintenance_requirement": str(self.gross() * self.mm), **self.reply}
+            return 200, {"equity": str(self.equity()), "maintenance_requirement": str(self.margin()), **self.reply}
         if u.path == "/v1/positions":
-            return 200, {"items": [{"symbol": s, "asset_class": "crypto", "qty": str(a), "avg_cost": str(c), "mark_price": str(self.prices[s])}
+            return 200, {"items": [{"symbol": s, "asset_class": "crypto", "qty": str(a), "avg_cost": str(c), "mark_price": str(self.prices[s]),
+                                    "marked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock())), **self.position_reply}
                                    for s, (a, c) in self.pos.items()]}
         if u.path == "/v1/fills":
             return page(self.fills)
