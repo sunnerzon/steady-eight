@@ -250,5 +250,5 @@ def result(rets, liquidated, eq, fills, first10, start, min_dist, turnover, curv
     return {
         "start": start, "score": mppm(rets or [0], liquidated=liquidated), "liq": liquidated,
         "ret": eq - 1, "dd": 1.0 if liquidated else max_drawdown(curve), "fills": fills,
-        "min_dist": min_dist, "ten": first10 is not None, "turnover": turnover,
+        "min_dist": min_dist, "ten": first10 is not None, "turnover": turnover, "splits": rets,
     }

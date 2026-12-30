@@ -16,7 +16,7 @@ from tests.venue import KEY, P, Venue
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COINS = ["BTC", "ETH", "SOL"]
-CFG = {"strategy": "momentum", "param": [4, 42], "gross": 3, "target": 6.0, "coins": COINS}
+CFG = {"strategy": "momentum", "param": [4, 42], "gross": 3, "adaptive": True, "target": 6.0, "coins": COINS}
 T0 = 1798653600 + 60  # 2026-12-30T18:01Z
 
 

@@ -396,7 +396,7 @@ class Bot:
             self.log("only %d coins have current candles: no decision yet" % len(bars))
             return
         args = self.clock_args(now, equity)
-        mult = S.risk_multiplier(st["target"], st["need0"], *args)
+        mult = S.risk_multiplier(st["target"], st["need0"], *args) if self.cfg["adaptive"] else 1.0
         gross = S.effective_gross(self.cfg["gross"], mult)
         ranked = sorted(bars, key=lambda c: -sum(b[5] for b in bars[c][-168:]))[:S.TOP_N]
         sig, vol = {}, {}

@@ -19,7 +19,7 @@ COINS = ["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "BNB", "LTC"
          "AAVE", "SUI", "ENA", "ZEC", "HYPE", "BCH", "WLD"]
 START = 1672531200000  # 2023-01-01
 H = 3600000
-ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+ROOT = os.environ.get("BACKTEST_DATA") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 API = "https://fapi.binance.com"
 http = Http(timeout=12)
 
@@ -48,15 +48,16 @@ def save(path, rows):
     os.replace(path + ".tmp", path)
 
 
-def fetch(coin):
+def fetch(coin, start=START, end=None):
+    """All candles and funding from `start` to `end` (exclusive, ms; None: now), topping up what is there."""
+    end = end or int(time.time() * 1000)
     sym = coin + "USDT"
     p = os.path.join(ROOT, coin + "_1h.csv")
     rows = load(p)
-    t = int(rows[-1][0]) + H if rows else START
+    t = int(rows[-1][0]) + H if rows else start
     while True:
-        page = get("%s/fapi/v1/klines?symbol=%s&interval=1h&limit=1500&startTime=%d" % (API, sym, t))
-        now = int(time.time() * 1000)
-        rows += [[k[0], k[1], k[2], k[3], k[4], k[7]] for k in page if k[6] < now]
+        page = get("%s/fapi/v1/klines?symbol=%s&interval=1h&limit=1500&startTime=%d&endTime=%d" % (API, sym, t, end - 1))
+        rows += [[k[0], k[1], k[2], k[3], k[4], k[7]] for k in page if k[6] < end]
         if len(page) < 1500:
             break
         t = page[-1][0] + H
@@ -64,9 +65,9 @@ def fetch(coin):
     save(p, rows)
     p = os.path.join(ROOT, coin + "_fund.csv")
     fund = load(p)
-    t = int(fund[-1][0]) + 1 if fund else START
+    t = int(fund[-1][0]) + 1 if fund else start
     while True:
-        page = get("%s/fapi/v1/fundingRate?symbol=%s&limit=1000&startTime=%d" % (API, sym, t))
+        page = get("%s/fapi/v1/fundingRate?symbol=%s&limit=1000&startTime=%d&endTime=%d" % (API, sym, t, end - 1))
         fund += [[f["fundingTime"], f["fundingRate"]] for f in page]
         if len(page) < 1000:
             break

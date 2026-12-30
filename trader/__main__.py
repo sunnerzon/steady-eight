@@ -17,6 +17,7 @@ from .exchange import Exchange, Fatal
 from .market import Market
 from .paper import PaperExchange
 from .store import Store
+from .strategy import MAX_BASE_GROSS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -47,6 +48,8 @@ def main(argv=None):
         cfg = json.load(f)
     if os.environ.get("TARGET_SCORE"):
         cfg["target"] = float(os.environ["TARGET_SCORE"])
+    if not 0 < cfg["gross"] <= MAX_BASE_GROSS:
+        sys.exit("settings.json: base gross must be over 0 and at most %s" % MAX_BASE_GROSS)
     base = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg")
     key, commit8 = os.environ.pop("CT_API_KEY", ""), os.environ.get("RACE_COMMIT8", "")
     if not a.paper_account:
@@ -68,7 +71,7 @@ def main(argv=None):
         exchange, mode = Exchange(base, key), "LIVE" if a.live else "DRY RUN, nothing is sent"
     store = Store(state, commit8)
     log = make_log(os.path.join(state, "bot.log"), key)
-    log("start: %s, state in %s, %s" % (mode, state, {k: cfg[k] for k in ("strategy", "param", "gross", "target")}))
+    log("start: %s, state in %s, %s" % (mode, state, {k: cfg[k] for k in ("strategy", "param", "adaptive", "gross", "target")}))
     bot = Bot(exchange, market, store, cfg, log, live=a.live or bool(a.paper_account))
     stop = threading.Event()
 

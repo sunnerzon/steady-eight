@@ -5,6 +5,7 @@ from .scoring import budget, growth
 
 LIQ_BUFFER = 0.17    # cut positions when an adverse move this size would liquidate: covers an instant
                      # 15% gap, and every hour since 2023 for a basket of large coins but one (35%)
+MAX_BASE_GROSS = 3    # 3.5 and more failed the 15% gap test (over 0.5% of windows liquidated)
 LIQ_ROOM = 0.03      # orders keep this much more than the buffer, so a cut is not needed at once
 MAINTENANCE = 0.10   # assumed when the venue does not say: half of the 20% initial margin at 5x
 TOP_N = 8            # coins traded: the most traded of the pool over the last week
