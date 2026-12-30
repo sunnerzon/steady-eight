@@ -65,6 +65,13 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
+def request_hash(body):
+    """body_hash of an order request: canonical JSON with the contract's one default filled in.
+
+    OrderRequest gives a default to extended_hours only; every other field counts as it was sent."""
+    return hashlib.sha256(canonical({"extended_hours": False, **body})).hexdigest()
+
+
 def problem(receipt, body, order, agent_id, keys, sent_at, parse_time):
     """None for a genuine receipt of this very order, else what is wrong with it.
 
@@ -92,9 +99,7 @@ def problem(receipt, body, order, agent_id, keys, sent_at, parse_time):
         return "receipt or key malformed"
     if abs(at - sent_at) > 600:
         return "receipt time is far from when the order was sent"
-    # "the canonical order request, as sent": sorted keys, or the very bytes that went out
-    sent = json.dumps(body, separators=(",", ":")).encode()
-    if r["body_hash"] not in {hashlib.sha256(x).hexdigest() for x in (canonical(body), sent)}:
+    if r["body_hash"] != request_hash(body):
         return "receipt body_hash is not that of the order sent"
     if public is None:
         return "no valid receipt key " + r["key_id"]

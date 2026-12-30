@@ -175,10 +175,17 @@ class Venue:
                           "qty_increment": "0.0001", "min_qty": "0.0001"}) if s in self.prices else (404, {"code": "not_found", "message": "no"})
         return 404, {"code": "not_found", "message": "no"}
 
+    @staticmethod
+    def body_hash(body):
+        """The venue's own rule, written apart from the bot's; tests/test_receipt.py holds the bot's to a real receipt."""
+        full = dict(body)
+        full.setdefault("extended_hours", False)
+        return hashlib.sha256(json.dumps(full, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
     def receipt(self, order, body):
         r = {"version": 1, "key_id": "receipt-test", "log_origin": "fixture/log", "agent_id": AGENT, "order_id": order["id"],
              "client_order_id": body["client_order_id"], "seq": order["seq"], "event_seq": order["seq"],
-             "server_time": self.stamp()[:-1] + ".000000Z", "body_hash": hashlib.sha256(R.canonical(body)).hexdigest(), "commitment": "0" * 64}
+             "server_time": self.stamp()[:-1] + ".000000Z", "body_hash": self.body_hash(body), "commitment": "0" * 64}
         r = self.receipt_edit(r)
         signature = SIGNER.sign(b"copytrade-receipt-v1\n" + R.canonical(r))
         return self.receipt_break(dict(r, signature=base64.b64encode(signature).decode()))
