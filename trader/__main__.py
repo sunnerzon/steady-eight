@@ -1,4 +1,4 @@
-"""python3 -m trader [--live] [--adopt] [--paper-account USD]
+"""python3 -m trader [--live [--trial]] [--adopt] [--paper-account USD]
 
 Without --live nothing is ever sent. See README.md for the environment variables."""
 import argparse
@@ -38,12 +38,15 @@ def make_log(path, secret):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="trader")
     ap.add_argument("--live", action="store_true", help="really send orders; the default only prints them")
+    ap.add_argument("--trial", action="store_true", help="with --live: one opening order of 1%% of equity, checked against the forecast")
     ap.add_argument("--adopt", action="store_true", help="rebuild local records from the venue and lift a latched halt")
     ap.add_argument("--paper-account", type=float, metavar="USD", help="rehearse on a local account; needs no key")
     ap.add_argument("--passes", type=int, default=0, help="stop after this many passes")
     a = ap.parse_args(argv)
     if a.live and a.paper_account:
         ap.error("--live and --paper-account exclude each other")
+    if a.trial and not a.live:
+        ap.error("--trial needs --live")
     with open(os.path.join(HERE, "settings.json")) as f:
         cfg = json.load(f)
     if os.environ.get("TARGET_SCORE"):
@@ -72,7 +75,8 @@ def main(argv=None):
     store = Store(state, commit8)
     log = make_log(os.path.join(state, "bot.log"), key)
     log("start: %s, state in %s, %s" % (mode, state, {k: cfg[k] for k in ("strategy", "param", "adaptive", "gross", "target")}))
-    bot = Bot(exchange, market, store, cfg, log, live=a.live or bool(a.paper_account))
+    bot = Bot(exchange, market, store, cfg, log, live=a.live or bool(a.paper_account),
+              unified=os.environ.get("UNIFIED_LEDGER") == "verified", trial=a.trial)
     stop = threading.Event()
 
     def ask(*_):

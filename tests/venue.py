@@ -19,7 +19,8 @@ class Venue:
         self.cash, self.pos, self.orders, self.fills, self.seq = D(cash), {}, [], [], 0
         self.faults, self.posts, self.down, self.mm, self.reply = [], [], False, D("0.1"), {}
         self.lock = threading.RLock()
-        self.on_post, self.clock, self.position_reply = lambda: None, time.time, {}
+        self.on_post, self.clock, self.position_reply, self.domain = lambda: None, time.time, {}, {}
+        self.fee, self.receipts = D("0.00045"), True
         self.margin = lambda: self.gross() * self.mm
         venue = self
 
@@ -73,6 +74,9 @@ class Venue:
 
     # ---- account ----
 
+    def stamp(self):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock()))
+
     def equity(self):
         return self.cash + sum(q * (self.prices[s] - c) for s, (q, c) in self.pos.items())
 
@@ -93,7 +97,7 @@ class Venue:
         self.pos.pop(s, None)
         if new:
             self.pos[s] = (new, cost)
-        fee = price * qty * D("0.00045")
+        fee = price * qty * self.fee
         self.cash -= fee
         self.seq += 1
         order["filled_qty"], order["avg_fill_price"], order["fees"] = str(D(order["filled_qty"]) + qty), str(price), str(fee)
@@ -111,10 +115,12 @@ class Venue:
         if method == "POST":
             return self.post(body)
         if u.path == "/v1/account":
-            return 200, {"equity": str(self.equity()), "maintenance_requirement": str(self.margin()), **self.reply}
+            same = {"maintenance_requirement": str(self.margin()), "buying_power": str(max(D(0), 5 * self.equity() - self.gross()))}
+            return 200, {"equity": str(self.equity()), "as_of": self.stamp(), **same, "domains": [
+                {"domain": "crypto_perp", "domain_equity": str(self.equity()), "in_session": True, **same, **self.domain}], **self.reply}
         if u.path == "/v1/positions":
             return 200, {"items": [{"symbol": s, "asset_class": "crypto", "qty": str(a), "avg_cost": str(c), "mark_price": str(self.prices[s]),
-                                    "marked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock())), **self.position_reply}
+                                    "marked_at": self.stamp(), **self.position_reply}
                                    for s, (a, c) in self.pos.items()]}
         if u.path == "/v1/fills":
             return page(self.fills)
@@ -169,4 +175,4 @@ class Venue:
             return None
         if fault == "500":
             return 500, {"code": "internal", "message": "oops"}
-        return 202, {"order": o, "receipt": {}}
+        return 202, {"order": o, "receipt": {"order_id": o["id"], "client_order_id": o["client_order_id"], "signature": "fake"} if self.receipts else {}}

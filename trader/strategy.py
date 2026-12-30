@@ -249,3 +249,22 @@ def open_room(equity, book, tiers, factor, coin, want, buffer=LIQ_BUFFER):
         m = (a + b) / 2
         a, b = (m, b) if distance_after(equity, book, tiers, factor, coin, m) >= floor else (a, m)
     return a
+
+
+MAX_SLIP = 0.0010   # frozen: average fill of an opening order against the middle of the book
+MAX_TOP_UPS = 3     # orders per coin and decision after one that did not fill as asked
+
+
+def depth_within(levels, mid, limit=MAX_SLIP):
+    """Quantity one side of the book gives at an average price within `limit` of `mid`.
+
+    levels: [(price, size)] from the best; works for asks and for bids."""
+    qty = cost = 0.0
+    sign = 1 if levels[0][0] >= mid else -1
+    worst = mid * (1 + sign * limit)
+    for price, size in levels:
+        if sign * (cost + price * size) <= sign * worst * (qty + size):
+            qty, cost = qty + size, cost + price * size
+        else:
+            return qty + max(0.0, (worst * qty - cost) / (price - worst))
+    return qty

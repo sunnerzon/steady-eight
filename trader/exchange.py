@@ -18,6 +18,7 @@ class Exchange:
         self._auth = {"Authorization": "Bearer " + key}
         self.http = http or Http(timeout=10)
         self.pause = pause
+        self.receipt = None  # of the last accepted order
         self.proven = False  # the key has worked: a later 401 or 403 is an outage, not a bad key
 
     def __repr__(self):
@@ -86,7 +87,7 @@ class Exchange:
             return "unknown", str(e)
         answer = answer if isinstance(answer, dict) else {}
         if status in (200, 202):
-            order = answer.get("order")
+            order, self.receipt = answer.get("order"), answer.get("receipt")
             return ("accepted", order) if order and order.get("id") else ("unknown", "answer without an order")
         if status == 429:
             try:

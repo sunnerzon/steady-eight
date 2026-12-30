@@ -36,7 +36,8 @@ class Store:
 
     def _apply(self, e):
         if e["e"] == "intent":
-            self.intents[e["id"]] = {"id": e["id"], "body": e["body"], "t": e["t"], "status": "sent", "order_id": None, "filled": "0"}
+            self.intents[e["id"]] = {"id": e["id"], "body": e["body"], "t": e["t"], "status": "sent", "order_id": None, "filled": "0",
+                                     **{k: e[k] for k in ("slot", "goal", "top_up", "short") if k in e}}
             self.top = max(self.top, int(TAG.match(e["id"]).group(2)))
         else:
             it = self.intents[e["id"]]
@@ -50,10 +51,12 @@ class Store:
         os.fsync(self.file.fileno())
         self._apply(e)
 
-    def intent(self, body, now):
-        """Write the order down, with the next number, before anything is sent."""
+    def intent(self, body, now, note=None):
+        """Write the order down, with the next number, before anything is sent.
+
+        note: for an opening order, the decision it serves, so that a restart can count its top-ups."""
         cid = "mf1.%s.%d" % (self.commit8, self.top + 1)
-        self._append({"e": "intent", "id": cid, "t": now, "body": dict(body, client_order_id=cid)})
+        self._append({"e": "intent", "id": cid, "t": now, "body": dict(body, client_order_id=cid), **(note or {})})
         return self.intents[cid]
 
     def outcome(self, cid, status, order=None, reason=None):

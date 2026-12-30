@@ -38,8 +38,14 @@ class FakeMarket:
         self.venue, self.clock, self.coins, self.ok = venue, clock, COINS, True
         self.margin_tiers = {c: [(0.0, 10.0), (2e7, 5.0)] for c in COINS}
 
+        self.depth = {}  # coin: USD on each of two levels, 1 bp and 30 bp from the middle
+
     def tiers(self):
         return self.margin_tiers
+
+    def book(self, coin):
+        p, usd = float(self.venue.prices[coin + P]), self.depth.get(coin, 1e7)
+        return usd and tuple([(p * (1 + k * x), usd / p) for x in (0.0001, 0.003)] for k in (-1, 1))
 
     def mids(self):
         if not self.ok:
@@ -69,14 +75,14 @@ class Case(unittest.TestCase):
         self.store = None
         self.bot = self.start()
 
-    def start(self, live=True, cfg=CFG, commit="abcdef12"):
+    def start(self, live=True, cfg=CFG, commit="abcdef12", **kw):
         if self.store:
             self.store.close()
         self.store = Store(self.dir.name, commit)
         self.addCleanup(self.store.close)
         self.market = FakeMarket(self.venue, self.clock)
         ex = Exchange(self.venue.url, KEY, Http(timeout=2), pause=0)
-        return B.Bot(ex, self.market, self.store, cfg, self.lines.append, live, self.clock, self.clock.sleep)
+        return B.Bot(ex, self.market, self.store, cfg, self.lines.append, live, self.clock, self.clock.sleep, **kw)
 
     def passes(self, n=1, step=30):
         for _ in range(n):
@@ -621,7 +627,13 @@ class OpeningGate(Case):
             "no maintenance": lambda: self.venue.reply.update(maintenance_requirement=None),
             "nonsense maintenance": lambda: self.venue.reply.update(maintenance_requirement="NaN"),
             "zero maintenance with a book": lambda: self.venue.reply.update(maintenance_requirement="0"),
-            "unknown domain margin": lambda: self.venue.reply.update(domains=[{"domain": "crypto_perp"}]),
+            "unknown domain margin": lambda: self.venue.domain.update(maintenance_requirement=None),
+            "unknown domain equity": lambda: self.venue.domain.update(domain_equity=None),
+            "no domain at all": lambda: self.venue.reply.update(domains=[]),
+            "domain out of session": lambda: self.venue.domain.update(in_session=False),
+            "no buying power": lambda: self.venue.domain.update(buying_power="0"),
+            "old account": lambda: self.venue.reply.update(as_of="2026-12-30T17:58:00Z"),
+            "account without a time": lambda: self.venue.reply.update(as_of=None),
             "positions at cost": lambda: self.venue.reply.update(at_cost=True),
             "no mark time": lambda: self.venue.position_reply.update(marked_at=None),
             "old mark": lambda: self.venue.position_reply.update(marked_at="2026-12-30T17:00:00Z"),
@@ -637,7 +649,7 @@ class OpeningGate(Case):
                 self.passes(1)
                 self.assertEqual(len(self.venue.posts), n)
                 self.assertTrue(self.said("not opening") or name == "no mark")
-                self.venue.reply, self.venue.position_reply, self.market.margin_tiers = {}, {}, full
+                self.venue.reply, self.venue.position_reply, self.venue.domain, self.market.margin_tiers = {}, {}, {}, full
         self.passes(4)
         self.assertGreater(self.gross(), 2.7)
 
@@ -678,6 +690,200 @@ class OpeningGate(Case):
         self.passes(3)
         self.assertEqual(self.bot.st["halt"]["kind"], "reconciliation")
         self.assertEqual(self.opens(n), [])
+
+
+class Execution(Case):
+    """Depth, the limit on top-ups, and closes that nothing about opening can hold back."""
+    BTC = "BTC" + P
+
+    def sent(self, symbol, effect="open"):
+        return [b for b in self.venue.posts if b["symbol"] == symbol and b["position_effect"] == effect]
+
+    def test_depth_within_ten_basis_points(self):
+        from trader.strategy import depth_within
+        asks = [(100.05, 10.0), (100.25, 100.0)]
+        q = depth_within(asks, 100.0)
+        self.assertAlmostEqual((10 * 100.05 + (q - 10) * 100.25) / q, 100.1)
+        bids = [(99.95, 10.0), (99.75, 100.0)]
+        self.assertAlmostEqual(depth_within(bids, 100.0), q)
+        self.assertEqual(depth_within([(100.2, 5.0)], 100.0), 0.0)
+        self.assertEqual(depth_within([(100.01, 5.0)], 100.0), 5.0)  # no more than what is shown
+
+    def test_thin_book_shrinks_the_order_and_three_top_ups_end_it(self):
+        self.market.depth["BTC"] = 1000.0
+        self.passes(3)
+        first = self.sent(self.BTC)[0]
+        self.assertLess(float(first["qty"]) * 50000, 1500)
+        self.assertTrue(self.said("the book of BTC takes"))
+        self.passes(20)
+        self.assertEqual(len(self.sent(self.BTC)), 4)  # the order and three top-ups
+        self.assertTrue(self.said("3 top-ups used"))
+        self.market.depth.clear()
+        self.passes(5)
+        self.assertEqual(len(self.sent(self.BTC)), 4)
+        self.clock.t += 4 * 3600  # a new decision starts a new count
+        self.passes(3)
+        self.assertGreater(len(self.sent(self.BTC)), 4)
+
+    def test_book_too_thin_or_missing_is_skipped(self):
+        for depth in (100.0, None):
+            self.market.depth["BTC"] = depth
+            self.passes(3)
+            self.assertEqual(self.sent(self.BTC), [])
+        self.assertTrue(self.said("no fresh order book for BTC"))
+        self.assertTrue(self.sent("ETH" + P))
+
+    def test_restart_does_not_reset_the_count(self):
+        self.market.depth["BTC"] = 1000.0
+        self.bot.run_once()  # crashes would lose state.json's newest copy, not the journal
+        self.bot.allowance = lambda: 30.0
+        for _ in range(8):
+            self.bot = self.start()
+            self.passes(1)
+        self.assertEqual(len(self.sent(self.BTC)), 4)
+
+    def test_no_top_up_once_the_goal_has_changed(self):
+        self.venue.faults = ["partial"]
+        self.passes(1)
+        s = self.venue.posts[0]["symbol"]
+        n = len(self.sent(s))
+        self.bot.st["goal"][s] *= 0.9
+        self.passes(5)
+        self.assertEqual(len(self.sent(s)), n)
+        self.assertTrue(self.said("its goal has changed"))
+
+    def test_full_slices_are_not_top_ups(self):
+        self.passes(3)
+        self.assertGreater(len(self.sent(self.BTC)), 4)
+        self.assertFalse(any(it["top_up"] for it in self.store.intents.values()))
+
+    def test_closes_ignore_every_opening_limit(self):
+        self.passes(3)
+        self.assertTrue(self.venue.pos)
+        self.store.intent({"symbol": self.BTC, "position_effect": "open"}, self.clock())  # an opening order in doubt
+        self.bot.allowance = lambda: 0.0
+        self.bot.refused = 9
+        self.market.depth = {c: None for c in COINS}
+        self.market.margin_tiers = {}
+        self.venue.domain = {"domain_equity": None}
+        self.bot.st["locked"] = True
+        self.passes(1)
+        self.assertEqual(self.venue.pos, {})
+
+    def test_closes_go_out_while_orders_cannot_be_looked_up(self):
+        self.passes(3)
+        self.store.intent({"symbol": self.BTC, "position_effect": "open"}, self.clock())
+
+        def down(cid):
+            raise ApiDown("orders")
+
+        self.bot.ex.find = down
+        self.bot.st["locked"] = True
+        self.passes(1)
+        self.assertEqual(self.venue.pos, {})
+        self.assertIsNone(self.bot.st["halt"])
+
+    def test_close_in_doubt_is_not_sent_twice(self):
+        self.passes(3)
+        self.store.intent({"symbol": self.BTC, "position_effect": "close"}, self.clock())
+        self.assertIsNone(self.bot.close(self.BTC, B.dec("1"), B.dec("0.01")))
+        self.assertEqual(self.sent(self.BTC, "close"), [])
+
+
+class Domains(Case):
+    def test_tighter_domain_equity_limits_the_book(self):
+        from trader.strategy import liq_distance
+        self.venue.domain = {"domain_equity": "50000"}
+        self.passes(5)
+        self.assertGreater(len(self.venue.orders), 3)
+        self.assertGreaterEqual(liq_distance(50000, float(self.venue.gross()), float(self.venue.margin())), 0.199)
+
+    def test_tighter_domain_margin_limits_the_book(self):
+        real = self.venue.handle
+
+        def handle(method, path, body):
+            self.venue.domain = {"maintenance_requirement": str(self.venue.gross() * B.dec("0.25"))}
+            return real(method, path, body)
+
+        self.venue.handle = handle
+        self.passes(5)
+        self.assertGreater(len(self.venue.orders), 3)
+        self.assertLess(self.gross(), 2.6)
+
+    def test_buying_power_caps_an_order(self):
+        self.venue.domain = {"buying_power": "7000"}
+        self.passes(1)
+        self.assertTrue(self.venue.posts)
+        for b in self.venue.posts:
+            self.assertLessEqual(float(b["qty"]) * float(self.venue.prices[b["symbol"]]), 7000.01)
+
+    def test_unified_ledger_needs_the_operators_word(self):
+        self.venue.reply = {"domains": []}
+        self.passes(3)
+        self.assertEqual(self.venue.posts, [])
+        self.assertTrue(self.said("UNIFIED_LEDGER"))
+        self.bot = self.start(unified=True)
+        self.passes(3)
+        self.assertGreater(self.gross(), 2.7)
+
+    def test_tiers_expire_and_a_failed_refresh_stops_opening(self):
+        from trader.market import Market
+        real = Market(COINS, clock=self.clock)
+        answer = {"universe": [{"name": c, "maxLeverage": 10, "marginTableId": 1} for c in COINS], "marginTables": []}
+        real._hl = lambda *a: answer
+        self.assertEqual(len(real.tiers()), 3)
+
+        def down(*a):
+            raise NetError("down")
+
+        real._hl = down
+        self.clock.t += 800
+        self.assertEqual(len(real.tiers()), 3)
+        self.clock.t += 200
+        self.assertEqual(real.tiers(), {})
+        self.market.tiers = real.tiers
+        self.passes(3)
+        self.assertEqual(self.venue.posts, [])
+        real._hl = lambda *a: answer
+        self.passes(3)
+        self.assertGreater(self.gross(), 2.7)
+
+    def test_order_book_answers_are_checked(self):
+        from trader.market import Market
+        m = Market(["BTC"], clock=self.clock)
+        level = lambda p: {"px": str(p), "sz": "2"}
+        good = {"coin": "BTC", "time": self.clock() * 1000, "levels": [[level(99), level(98)], [level(101), level(102)]]}
+        m._hl = lambda *a: good
+        self.assertEqual(m.book("BTC"), ([(99.0, 2.0), (98.0, 2.0)], [(101.0, 2.0), (102.0, 2.0)]))
+        for bad in ({"time": good["time"] - 60000}, {"levels": [[level(103)], [level(101)]]}, {"levels": [[], []]}, {"coin": "ETH"}):
+            m._hl = lambda *a, bad=bad: dict(good, **bad)
+            self.assertIsNone(m.book("BTC"))
+
+
+class Trial(Case):
+    def test_one_small_order_that_matches(self):
+        self.bot = self.start(trial=True)
+        self.passes(6)
+        self.assertEqual(len(self.venue.posts), 1)
+        self.assertAlmostEqual(self.gross(), 0.01, delta=0.001)
+        self.assertTrue(self.said("TRIAL matches"))
+        self.bot = self.start()
+        self.passes(3)
+        self.assertGreater(self.gross(), 2.7)
+
+    def test_any_deviation_latches(self):
+        spoil = {"fee": lambda: setattr(self.venue, "fee", B.dec("0.002")), "margin": lambda: setattr(self.venue, "mm", B.dec("0.2")),
+                 "receipt": lambda: setattr(self.venue, "receipts", False)}
+        for name, do in spoil.items():
+            with self.subTest(name):
+                self.setUp()
+                do()
+                self.bot = self.start(trial=True)
+                self.passes(2)
+                self.assertEqual(self.bot.st["halt"]["kind"], "trial")
+                self.bot = self.start()  # latched: a normal start opens nothing either
+                self.passes(3)
+                self.assertEqual(len(self.venue.posts), 1)
 
 
 class Program(Case):

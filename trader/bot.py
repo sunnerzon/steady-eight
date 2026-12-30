@@ -18,6 +18,8 @@ STALE_FLATTEN = 2 * 3600  # ... for this long: close everything
 API_HALT = 10 * 60       # venue unreachable for this long: halted until it has been fine for a while
 RECOVERY = 3             # good passes in a row that end an automatic halt
 BURST, PER_MIN, KEEP = 30, 3, 4   # order allowance; KEEP is never spent on opening
+ACCOUNT_AGE = 60         # ... and an account answer no older than this
+TRIAL_SIZE = 0.01        # of equity, the one order of a --trial run
 MARK_AGE = 120           # an opening order needs prices and marks no older than this
 LOST_AFTER = 60          # an order the venue still does not know after this was never accepted
 COIN_COOLDOWN = 12 * 3600
@@ -29,9 +31,11 @@ def dec(x):
 
 class Bot:
     def __init__(self, exchange, market, store, settings, log, live, clock=time.time, sleep=time.sleep,
-                 race=(RACE_OPEN, RACE_END)):
+                 race=(RACE_OPEN, RACE_END), unified=False, trial=False):
         self.ex, self.market, self.store, self.cfg, self.log, self.live = exchange, market, store, settings, log, live
         self.clock, self.sleep, self.race = clock, sleep, race
+        self.unified = unified   # the operator has checked that one account equity backs every position
+        self.trial, self.trial_sent = trial, None
         self.edges = split_edges(*race)
         self.lens = [(b - a) / DAY for a, b in zip(self.edges, self.edges[1:])]
         self.instruments, self.mid, self.mid_at, self.sent_at = {}, {}, None, {}
@@ -78,7 +82,7 @@ class Bot:
             tokens, last = max(0.0, tokens - 1), it["t"]
         return tokens if last is None else min(BURST, tokens + max(0, now - last) * PER_MIN / 60)
 
-    def place(self, symbol, side, qty, close):
+    def place(self, symbol, side, qty, close, note=None):
         """Send one market order; the intent is on disk before the first byte leaves."""
         if not symbol.endswith(SUFFIX):
             raise ValueError("not a crypto perpetual: " + symbol)
@@ -87,7 +91,7 @@ class Bot:
         if not self.live:
             self.log("DRY RUN would send %s %s %s (%s)" % (side, body["qty"], symbol, body["position_effect"]))
             return None
-        it = self.store.intent(body, self.clock())
+        it = self.store.intent(body, self.clock(), note)
         return self.deliver(it)
 
     def deliver(self, it):
@@ -286,16 +290,21 @@ class Bot:
 
     def step(self, now, fresh):
         st = self.st
+        known = True
         if self.live:
-            self.resolve()
+            try:
+                self.resolve()
+            except ApiDown:  # no matching of fills and no opening, but losses are still cut
+                known, self.unresolved = False, True
         account, positions = self.ex.account(), self.ex.positions()
-        if self.live:
+        if self.live and known:
             wrong = None
             for _ in range(3):  # a fill can land between two reads
                 wrong = self.reconcile(positions)
                 if not wrong:
                     break
                 self.sleep(1)
+                self.resolve()
                 positions = self.ex.positions()
             if wrong:
                 self.halt("reconciliation", wrong, latched=True, flatten=True)
@@ -354,7 +363,8 @@ class Bot:
         if st["cooldown"] != cooling:  # those closes go first; the rest waits for a fresh look
             return True
         self.decide(now, equity, held, value, fresh)
-        cutting = self.protect(equity, gross, maintenance, lim, held)
+        backing, required, _ = self.backing(account)
+        cutting = self.protect(equity if backing is None else min(equity, backing), gross, max(maintenance, required or 0), lim, held)
         self.execute(now, equity, held, fresh, reduce_only=cutting)
         return True
 
@@ -441,7 +451,11 @@ class Bot:
             self.close(s, dec(p["qty"]), abs(dec(p["qty"])))
 
     def close(self, symbol, position, qty):
-        if self.unresolved or self.clock() < self.quiet_until or self.live and self.allowance() < 1:
+        """Send a reduction. Limits on opening do not apply: only the venue's own Retry-After and an earlier
+        close of the same coin whose outcome is unknown. It can never go past flat (position_effect close)."""
+        if self.clock() < self.quiet_until or any(
+                it["status"] not in FINAL and it["status"] not in ("refused", "lost") and it["body"]["symbol"] == symbol
+                and it["body"]["position_effect"] == "close" for it in self.store.intents.values()):
             return None
         return self.place(symbol, "sell" if position > 0 else "buy", qty, close=True)
 
@@ -452,7 +466,10 @@ class Bot:
         goal, opens = self.st["goal"], []
         for s in set(goal) | set(held):
             if s not in self.instruments:
-                self.instruments[s] = self.ex.instrument(s)
+                try:
+                    self.instruments[s] = self.ex.instrument(s)
+                except ApiDown:
+                    self.instruments[s] = None
         for s in sorted(set(goal) | set(held)):
             have = dec(held[s]["qty"]) if s in held else Decimal(0)
             want = dec(goal.get(s, 0.0))
@@ -460,7 +477,7 @@ class Bot:
                 self.instruments.pop(s)
                 if have:
                     reduce_only = True
-                    if not want:
+                    if not want or want * have < 0:
                         self.close(s, have, abs(have))
                 continue
             step = dec(self.instruments[s]["qty_increment"])
@@ -476,7 +493,9 @@ class Bot:
                 opens.append((s, step))
         if reduce_only or self.st["halt"] or not fresh or self.refused >= 5 and not self.cool_off(now):
             return
-        view = None
+        view, slot = None, self.st["decided"]
+        if self.trial_sent and self.live:
+            return self.check_trial()
         for s, step in opens:
             coin = s[:-len(SUFFIX)]
             while not self.stopping:
@@ -495,13 +514,36 @@ class Bot:
                 want = dec(goal.get(s, 0.0))
                 if not want or have * want < 0 or not self.mid.get(coin):
                     break
-                price = max(self.mid[coin], mark)
+                history = [it for it in self.store.intents.values() if it.get("slot") == slot and it["body"]["symbol"] == s
+                           and it.get("reason") != "rate_limited"]
+                top_up = any(it["short"] or it["status"] != "filled" for it in history)
+                if top_up and (sum(it["top_up"] for it in history) >= S.MAX_TOP_UPS or history[-1]["goal"] != goal[s]):
+                    self.no_open("%s stays at %s until the next decision: %s" % (
+                        coin, have, "its goal has changed" if history[-1]["goal"] != goal[s] else "%d top-ups used" % S.MAX_TOP_UPS))
+                    goal[s] = float(have)
+                    break
+                book = self.market.book(coin)
+                if not book:
+                    self.no_open("no fresh order book for " + coin)
+                    break
+                middle = (book[0][0][0] + book[1][0][0]) / 2
+                if abs(middle / self.mid[coin] - 1) > 0.03 or mark and abs(middle / mark - 1) > 0.03:
+                    self.no_open("the order book of %s is far from its price" % coin)
+                    break
+                price = max(middle, mark)
                 left = float(abs(want) - abs(have)) * price
                 ask = min(left, S.limits(self.st["target"], self.st["need0"])["order"] * view["equity"])
+                if self.trial:
+                    ask = min(ask, TRIAL_SIZE * view["equity"])
                 if ask < 0.005 * view["equity"]:
                     break
                 room = S.open_room(view["equity"], view["book"], view["tiers"], view["factor"], coin, ask)
-                qty = (dec(room / price) / step).to_integral_value(ROUND_DOWN) * step
+                room = min(room, view["power"])
+                deep = S.depth_within(book[1] if want > 0 else book[0], middle)
+                qty = (dec(min(room / price, deep)) / step).to_integral_value(ROUND_DOWN) * step
+                short = deep < room / price
+                if short:
+                    self.no_open("the book of %s takes %s within %.0f bp, %.4g wanted" % (coin, qty, 1e4 * S.MAX_SLIP, room / price))
                 if room < ask:  # settle for what fits; the next decision may ask again
                     self.no_open("only %.0f of %.0f USD of %s fits: %.1f%% to liquidation after it, %.0f%% required" % (
                         room, ask, coin, 100 * S.distance_after(view["equity"], view["book"], view["tiers"], view["factor"], coin, ask),
@@ -510,9 +552,14 @@ class Bot:
                     goal[s] = math.copysign(float(abs(have) + (qty if fits else 0)), want)
                     if not fits:
                         break
-                if qty < dec(self.instruments[s]["min_qty"]):
+                if qty < dec(self.instruments[s]["min_qty"]) or float(qty) * price < 0.0025 * view["equity"]:
                     break
-                order = self.place(s, "buy" if want > 0 else "sell", qty, close=False)
+                order = self.place(s, "buy" if want > 0 else "sell", qty, close=False,
+                                   note={"slot": slot, "goal": goal[s], "top_up": top_up, "short": short})
+                if self.trial and order:
+                    self.trial_sent = {"order": order, "coin": coin, "add": float(order["filled_qty"]) * price, "view": view,
+                                       "receipt": self.ex.receipt}
+                    return self.check_trial()
                 if self.live:
                     if not order or order["status"] != "filled":
                         break
@@ -520,6 +567,55 @@ class Bot:
                     view["held"][coin] = (have + qty.copy_sign(want), price)
                     view["book"][coin] = view["book"].get(coin, 0.0) + float(qty) * price
                     view["equity"] -= float(qty) * price * S.OPEN_COST
+
+    def check_trial(self):
+        """Hold the one small order against the forecast. Opens nothing more in this run; a miss is latched."""
+        t = self.trial_sent
+        if t.get("checked"):
+            return
+        o, r, before = t["order"], t["receipt"] if isinstance(t["receipt"], dict) else {}, t["view"]
+        view, why = self.margin_view()
+        t["checked"], miss = True, []
+        if not view:
+            miss.append("the account cannot be read back: " + why)
+        value = float(o["filled_qty"]) * float(o.get("avg_fill_price") or 0)
+        fee = 1e4 * float(o["fees"]) / value if value else math.inf
+        book = dict(before["book"])
+        book[t["coin"]] = book.get(t["coin"], 0.0) + t["add"]
+        margin = before["factor"] * S.modelled_maintenance(book, before["tiers"])
+        got = view["required"] if view else math.nan
+        backing = view["equity"] if view else math.nan
+        if o["status"] != "filled":
+            miss.append("order " + o["status"])
+        if not fee <= 9:
+            miss.append("fee above 9 bp")
+        if not got <= 1.25 * margin:
+            miss.append("maintenance over 1.25 times the forecast")
+        if not backing >= 0.97 * before["equity"]:
+            miss.append("equity behind the position fell by over 3%")
+        if r.get("order_id") != o["id"] or r.get("client_order_id") != o["client_order_id"] or not r.get("signature"):
+            miss.append("no matching receipt")
+        self.log("TRIAL %s: fee %.2f bp (4.5 expected); maintenance %.2f USD (%.2f forecast); equity %.2f before, %.2f after; receipt %s" % (
+            o["client_order_id"], fee, got, margin, before["equity"], backing, r.get("order_id", "missing")))
+        if miss:
+            self.halt("trial", "; ".join(miss), latched=True)
+        else:
+            self.log("TRIAL matches the forecast. Nothing more is opened in this run; the signature itself was not verified")
+
+    def backing(self, account):
+        """(equity, maintenance requirement, buying power) behind the perpetuals; None for what is unknown.
+
+        The tighter of the account's and the crypto_perp domain's figures. Without that domain, or where its
+        equity means something else, only the operator's word (unified) lets the account's equity stand alone."""
+        rows = [d for d in account.get("domains") or [] if d.get("domain") == "crypto_perp"]
+        equity, required, power = ([number(x.get(k)) for x in [account] + rows] for k in ("equity", "maintenance_requirement", "buying_power"))
+        if self.unified:
+            equity, power = equity[:1], power[:1]
+        else:
+            equity = equity[:1] + [number(d.get("domain_equity")) for d in rows]
+            if not rows:
+                equity = [None]
+        return (None if None in equity else min(equity), None if None in required else max(required), None if None in power else min(power))
 
     def no_open(self, why):
         if why != self.last_refusal:
@@ -533,13 +629,24 @@ class Bot:
             wrong = self.reconcile(positions)
             if wrong:
                 return None, "not reconciled: " + wrong
+        try:
+            age = self.clock() - parse_time(account["as_of"])
+        except (KeyError, AttributeError, TypeError, ValueError):
+            age = math.inf
+        if abs(age) > ACCOUNT_AGE:
+            return None, "the account answer has no current as_of"
+        if any(d.get("domain") == "crypto_perp" and d.get("in_session") is not True for d in account.get("domains") or []):
+            return None, "the crypto_perp domain is not in session"
         equity, last = number(account.get("equity")), self.st["last_equity"]
         if not equity or equity <= 0 or account.get("at_cost") or last and abs(equity / last - 1) > 0.03:
             return None, "equity is unknown or not as expected"
-        required = [number(account.get("maintenance_requirement"))] + [
-            number(d.get("maintenance_requirement")) for d in account.get("domains") or [] if d.get("domain") == "crypto_perp"]
-        if None in required:
+        equity, required, power = self.backing(account)
+        if required is None:
             return None, "the maintenance requirement is unknown"
+        if equity is None:
+            return None, "the crypto_perp equity is unknown and UNIFIED_LEDGER is not set to verified"
+        if equity <= 0 or power is None or power <= 0:
+            return None, "no usable equity (%.2f) or buying power (%s) behind the perpetuals" % (equity, power)
         tiers, held, book, now = self.market.tiers(), {}, {}, self.clock()
         for p in positions:
             if not dec(p["qty"]):
@@ -551,10 +658,12 @@ class Bot:
                 return None, "%s has no current mark" % p["symbol"]
             held[coin] = (dec(p["qty"]), mark)
             book[coin] = abs(float(p["qty"])) * mark
-        if book and max(required) <= 0:
+        stated = [account] + [d for d in account.get("domains") or [] if d.get("domain") == "crypto_perp"]
+        if book and any(number(x.get("maintenance_requirement")) <= 0 for x in stated):
             return None, "the maintenance requirement is unknown"
-        factor = max(1.0, max(required) / S.modelled_maintenance(book, tiers)) if book else 1.0
-        return {"equity": equity, "held": held, "book": book, "tiers": tiers, "factor": factor}, None
+        factor = max(1.0, required / S.modelled_maintenance(book, tiers)) if book else 1.0
+        return {"equity": equity, "held": held, "book": book, "tiers": tiers, "factor": factor,
+                "power": power, "required": required}, None
 
     def cool_off(self, now):
         """After five refusals in a row, wait half an hour before opening again."""
