@@ -1,4 +1,5 @@
-"""Rolling out-of-sample study of the candidates.
+"""Exploratory rolling study: overlapping windows, looked at more than once. The one-time test is
+backtest/holdout.py.
 
     python3 -m backtest.run --trade-start 2026-12-30T18:00:00Z --target 6
 
@@ -76,22 +77,6 @@ def summary(rows, target):
     }
 
 
-def block_error(rows, target):
-    """Standard error of p_target from non-overlapping four-week blocks (windows overlap)."""
-    b = [rows[i:i + 28] for i in range(0, len(rows) - 27, 28)]
-    p = [sum(r[1] >= target for r in x) / 28 for x in b]
-    m = sum(p) / len(p)
-    return (sum((x - m) ** 2 for x in p) / (len(p) - 1) / len(p)) ** 0.5
-
-
-def paired(rows, control, target):
-    """Mean difference in p_target against the equal-weight control, and its block standard error."""
-    d = [(a[1] >= target) - (b[1] >= target) for a, b in zip(rows, control)]
-    b = [sum(d[i:i + 28]) / 28 for i in range(0, len(d) - 27, 28)]
-    m = sum(b) / len(b)
-    return sum(d) / len(d), (sum((x - m) ** 2 for x in b) / (len(b) - 1) / len(b)) ** 0.5
-
-
 def pick_params(res, name, g, target, t_of):
     """[(window position, param)] using only windows finished before each window opens."""
     out = []
@@ -146,8 +131,7 @@ def main():
            "btc_daily_vol_terciles": third, "btc_daily_vol_now": M.vol["BTC"][M.n - 1],
            "cash": {"score": -0.04, "p_target": 0.0, "p_positive": 0.0}, "rows": []}
     for (name, g), rows in tables.items():
-        row = {"strategy": name, "gross": g, "param_now": now[(name, g)], **summary(rows, a.target),
-               "p_target_se": block_error(rows, a.target)}
+        row = {"strategy": name, "gross": g, "param_now": now[(name, g)], **summary(rows, a.target)}
         row["p_target_by_vol"] = []
         for lo, hi in ((0, third[0]), (third[0], third[1]), (third[1], 9)):
             part = [r for r in rows if lo <= btc[r[0]] < hi]
@@ -156,8 +140,6 @@ def main():
         for y in (2025, 2026):
             part = [r for r in rows if time.gmtime(M.time(r[0])).tm_year == y]
             row["by_year"][y] = sum(r[1] >= a.target for r in part) / len(part)
-        if g != 0.5:
-            row["minus_equal"] = paired(rows, tables[("equal", g)], a.target)
         row["stress"] = {k: summary(stressed[(name, g, k)], a.target) for k in STRESS if (name, g, k) in stressed}
         out["rows"].append(row)
     with open(OUT, "w") as f:
@@ -178,14 +160,12 @@ def rounded(x):
 
 
 def show(out):
-    print("strategy  gross  P>=T (se)      P>0   liq    med     p25    maxDD fills P10  minDist | vol lo/mid/hi | 2025/2026")
+    print("strategy  gross  P>=T   P>0   liq    med     p25    maxDD fills P10  minDist | vol lo/mid/hi | 2025/2026")
     for r in out["rows"]:
-        print("%-9s %4s  %.3f (%.3f)  %.3f %.3f %7.2f %7.2f %.3f %4d %.2f  %.3f | %s | %s %s" % (
-            r["strategy"], r["gross"], r["p_target"], r["p_target_se"], r["p_positive"], r["p_liquidation"], r["median"], r["p25"],
+        print("%-9s %4s  %.3f  %.3f %.3f %7.2f %7.2f %.3f %4d %.2f  %.3f | %s | %s %s" % (
+            r["strategy"], r["gross"], r["p_target"], r["p_positive"], r["p_liquidation"], r["median"], r["p25"],
             r["worst_drawdown"], r["median_fills"], r["p_ten_fills"], r["min_liq_distance"],
             " ".join("%.2f" % x for x in r["p_target_by_vol"]), " ".join("%.2f" % x for x in r["by_year"].values()), r["param_now"]))
-        if "minus_equal" in r:
-            print("      minus equal weight       %+.3f (se %.3f)" % tuple(r["minus_equal"]))
         for k, s in r["stress"].items():
             print("      %-24s P>=T %.3f P>0 %.3f liq %.3f minDist %.3f" % (k, s["p_target"], s["p_positive"], s["p_liquidation"], s["min_liq_distance"]))
 

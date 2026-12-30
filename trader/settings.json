@@ -1,8 +1,8 @@
 {
- "strategy": "momentum",
+ "strategy": "equal",
  "param": [
   4,
-  84
+  1
  ],
  "adaptive": true,
  "gross": 3,

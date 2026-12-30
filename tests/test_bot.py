@@ -496,6 +496,39 @@ class RiskRules(Case):
             self.bot.run_once()
 
 
+class Modes(Case):
+    EQUAL = dict(CFG, strategy="equal", param=[4, 1])
+
+    def test_equal_weight_buys_every_coin_alike(self):
+        self.bot = self.start(cfg=self.EQUAL)
+        self.passes(3)
+        self.assertGreater(self.gross(), 2.8)
+        self.assertGreaterEqual(len(self.venue.fills), 10)
+        held = [float(q * self.venue.prices[s]) for s, (q, _) in self.venue.pos.items()]
+        self.assertEqual(len(held), len(COINS))
+        self.assertLess(max(held) / min(held), 1.05)
+
+    def test_fixed_risk_ignores_progress_and_adaptive_does_not(self):
+        for adaptive, low in ((False, False), (True, True)):
+            self.bot = self.start(cfg=dict(self.EQUAL, adaptive=adaptive))
+            self.bot.st["decided"] = None
+            self.bot.track(100000.0, self.clock())
+            self.bot.st["done"][-1] = 0.08  # well ahead
+            self.passes(1)
+            line = next(x for x in reversed(self.lines) if x.startswith("decision"))
+            self.assertEqual("risk x1.00" not in line, low)
+
+    def test_shipped_settings(self):
+        from trader.strategy import MAX_BASE_GROSS, PARAMS
+        with open(os.path.join(ROOT, "trader", "settings.json")) as f:
+            cfg = json.load(f)
+        with open(os.path.join(ROOT, "backtest", "holdout.json")) as f:
+            choice = json.load(f)["choice"]
+        self.assertEqual((cfg["strategy"], cfg["adaptive"]), (choice["strategy"], choice["risk"] == "adaptive"))
+        self.assertLessEqual(cfg["gross"], MAX_BASE_GROSS)
+        self.assertIn(tuple(cfg["param"]), PARAMS[cfg["strategy"]])
+
+
 class Program(Case):
     def test_missing_key(self):
         env = {k: v for k, v in os.environ.items() if k not in ("CT_API_KEY", "RACE_COMMIT8")}

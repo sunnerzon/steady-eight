@@ -1,45 +1,39 @@
-"""Turn backtest/results.json into trader/settings.json.
+"""Write trader/settings.json from the evidence in backtest/.
 
-    python3 -m backtest.select            # show the choice
-    python3 -m backtest.select --write    # and use it
+    python3 -B -m backtest.select [--write]
 
-Order of rules: tenth fill practically certain; liquidations under 0.5% of windows when every coin
-gaps 15% against the book at once; then P(score >= target) among the three candidates (equal
-weight is a control, shown beside them). Differences under one point are inside the noise and
-go to P(score > 0), then fewer liquidations, then the median.
+Strategy and risk mode come from the one-time holdout test (holdout.json) and are not chosen again.
+Base exposure for the target in results.json: the level, at most the tested one, with the highest
+share of windows reaching the target, among those with 10 fills in 99% of windows and liquidations
+under 0.5% when every coin gaps 15% against the book.
 """
 import argparse
 import json
-import os
 
-from trader.strategy import PARAMS
+from trader.strategy import MAX_BASE_GROSS
 
 from .fetch import COINS
+from .holdout import OUT as HOLDOUT, SETTINGS
 from .run import OUT
 
-SETTINGS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "trader", "settings.json")
 
-
-def allowed(r):
-    return r["p_ten_fills"] >= 0.99 and r["stress"] and r["stress"]["15% adverse gap"]["p_liquidation"] < 0.005
-
-
-def choose(results):
-    ok = [r for r in results["rows"] if allowed(r) and r["strategy"] != "equal"]
-    top = max(r["p_target"] for r in ok)
-    near = [r for r in ok if r["p_target"] > top - 0.01]
-    return max(near, key=lambda r: (r["p_positive"], -r["p_liquidation"], r["median"]))
+def choose(results, holdout):
+    c = holdout["choice"]
+    ok = [r for r in results["rows"] if r["strategy"] == c["strategy"] and r["stress"]
+          and r["gross"] <= min(c["gross"], MAX_BASE_GROSS)
+          and r["p_ten_fills"] >= 0.99 and r["stress"]["15% adverse gap"]["p_liquidation"] < 0.005]
+    adaptive = c["risk"] == "adaptive"
+    best = max(ok, key=lambda r: (r if adaptive else r["stress"]["static risk"])["p_target"])
+    return {"strategy": c["strategy"], "param": best["param_now"], "adaptive": adaptive, "gross": best["gross"],
+            "target": results["target"], "coins": COINS}
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--write", action="store_true")
     a = ap.parse_args()
-    with open(OUT) as f:
-        results = json.load(f)
-    r = choose(results)
-    assert tuple(r["param_now"]) in PARAMS[r["strategy"]]
-    cfg = {"strategy": r["strategy"], "param": r["param_now"], "gross": r["gross"], "target": results["target"], "coins": COINS}
+    with open(OUT) as f, open(HOLDOUT) as g:
+        cfg = choose(json.load(f), json.load(g))
     print(json.dumps(cfg))
     if a.write:
         with open(SETTINGS, "w") as f:
