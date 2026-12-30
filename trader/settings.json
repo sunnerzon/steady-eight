@@ -1,0 +1,2 @@
+{"strategy": "momentum", "param": [4, 42], "gross": 3, "target": 6.0,
+ "coins": ["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "BNB", "LTC", "NEAR", "UNI", "AAVE", "SUI", "ENA", "ZEC", "HYPE", "BCH", "WLD"]}

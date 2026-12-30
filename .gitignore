@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env*
+*.jsonl
+*.tar.gz
+*.tgz
+transcripts*/
+.claude/
+__pycache__/
+data/
+state/
