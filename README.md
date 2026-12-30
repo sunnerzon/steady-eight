@@ -1,8 +1,8 @@
 # 预测周交易程序（predicted-crypto-week-02）
 
 [![make.fun · predicted-crypto-week-02](https://make.fun/badge/predicted-crypto-week-02.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
-[![rank](https://make.fun/badge/predicted-crypto-week-02/OWNER/REPO/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
-[![reward](https://make.fun/badge/predicted-crypto-week-02/OWNER/REPO/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![rank](https://make.fun/badge/predicted-crypto-week-02/sunnerzon/steady-eight/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![reward](https://make.fun/badge/predicted-crypto-week-02/sunnerzon/steady-eight/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
 
 参赛作品，比赛页面：[predicted-crypto-week-02](https://make.fun/bounty/predicted-crypto-week-02)。
 
@@ -114,7 +114,7 @@ python3 -B -m trader --live --trial
 - 状态目录丢失时程序会停机而不是猜；确认账户无误后运行 `python3 -B -m trader --live --adopt`，从接口重建记录。
 - 收到 SIGTERM 会存好状态再退出，持仓保留。
 
-参赛入口 `main.py` 只把根目录的 `PREDICTED.json` 原样复制到 `/output/`。这个文件是绑定回执，由作者在开发会话之外按官方流程生成并提交；没有它入口会报错，参赛提交也无效。
+参赛入口 `main.py` 只把根目录的 `PREDICTED.json` 原样复制到 `/output/`。这个文件是绑定回执，由作者在开发会话之外按官方流程生成，已原样放入仓库；官方是否接收，以官方检查结果为准。
 
 ## 换目标分或推迟开始
 
