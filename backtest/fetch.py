@@ -7,6 +7,7 @@ and <COIN>_fund.csv = time_ms,rate. The bot itself trades Hyperliquid perps; `--
 these candles with Hyperliquid's own over the last ~200 days.
 """
 import argparse
+import calendar
 import csv
 import os
 import sys
@@ -91,10 +92,12 @@ def check(coin):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
+    ap.add_argument("--until", help="stop at this time, such as 2026-12-30T06:00:00Z; default: now")
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args()
     os.makedirs(ROOT, exist_ok=True)
-    job = check if a.check else fetch
+    end = a.until and calendar.timegm(time.strptime(a.until, "%Y-%m-%dT%H:%M:%SZ")) * 1000
+    job = check if a.check else lambda coin: fetch(coin, end=end)
     with ThreadPoolExecutor(5) as ex:
         for line in ex.map(job, COINS):
             print(line, flush=True)

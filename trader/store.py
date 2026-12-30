@@ -19,6 +19,7 @@ class Store:
         self.state_path = os.path.join(directory, "state.json")
         self.path = os.path.join(directory, "orders.jsonl")
         self.intents, self.by_order, self.top = {}, {}, 0
+        self.trial = None  # {"id", "state": pending | passed | failed | cleared, forecast, ...}
         good = 0
         if os.path.exists(self.path):
             with open(self.path, "rb") as f:
@@ -39,6 +40,10 @@ class Store:
             self.intents[e["id"]] = {"id": e["id"], "body": e["body"], "t": e["t"], "status": "sent", "order_id": None, "filled": "0",
                                      **{k: e[k] for k in ("slot", "goal", "top_up", "short") if k in e}}
             self.top = max(self.top, int(TAG.match(e["id"]).group(2)))
+            if "trial" in e:
+                self.trial = dict(e["trial"], id=e["id"], state="pending")
+        elif e["e"] == "trial":
+            self.trial.update({k: e[k] for k in ("state", "why", "receipt") if k in e})
         else:
             it = self.intents[e["id"]]
             it.update({k: e[k] for k in ("status", "order_id", "filled", "reason") if e.get(k) is not None})
@@ -63,6 +68,10 @@ class Store:
         order = order or {}
         self._append({"e": "outcome", "id": cid, "status": status, "order_id": order.get("id"),
                       "filled": order.get("filled_qty"), "reason": reason or order.get("reason")})
+
+    def note_trial(self, **what):
+        """Put on record what became of the trial order: its receipt, or the verdict."""
+        self._append(dict(what, e="trial"))
 
     def adopt(self, order):
         """Take over an order found at the venue that this journal has never seen."""

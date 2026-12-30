@@ -82,6 +82,7 @@ class Case(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.market = FakeMarket(self.venue, self.clock)
         ex = Exchange(self.venue.url, KEY, Http(timeout=2), pause=0)
+        kw.setdefault("trial_required", False)  # the trial has its own tests
         return B.Bot(ex, self.market, self.store, cfg, self.lines.append, live, self.clock, self.clock.sleep, **kw)
 
     def passes(self, n=1, step=30):
@@ -530,14 +531,13 @@ class Modes(Case):
             self.assertEqual("risk x1.00" not in line, low)
 
     def test_shipped_settings(self):
-        from trader.strategy import MAX_BASE_GROSS, PARAMS
+        """What the frozen holdout rule chose (README.md), written out so that no result file is needed."""
+        from trader.strategy import MAX_BASE_GROSS
         with open(os.path.join(ROOT, "trader", "settings.json")) as f:
             cfg = json.load(f)
-        with open(os.path.join(ROOT, "backtest", "holdout.json")) as f:
-            choice = json.load(f)["choice"]
-        self.assertEqual((cfg["strategy"], cfg["adaptive"]), (choice["strategy"], choice["risk"] == "adaptive"))
+        self.assertEqual({k: cfg[k] for k in ("strategy", "param", "adaptive", "gross", "target")},
+                         {"strategy": "equal", "param": [4, 1], "adaptive": True, "gross": 3, "target": 6.0})
         self.assertLessEqual(cfg["gross"], MAX_BASE_GROSS)
-        self.assertIn(tuple(cfg["param"]), PARAMS[cfg["strategy"]])
 
 
 class OpeningGate(Case):
@@ -861,32 +861,215 @@ class Domains(Case):
 
 
 class Trial(Case):
-    def test_one_small_order_that_matches(self):
-        self.bot = self.start(trial=True)
+    AGENT = {"handle": "fixture", "id": None}
+
+    def begin(self, trial=True):
+        self.bot = self.start(trial=trial, trial_required=True, agent=self.AGENT)
+
+    def ids_sent(self):
+        return {b["client_order_id"] for b in self.venue.posts}
+
+    def assert_closed_for_good(self):
+        """Failed, one opening order id ever used, and no kind of restart opens anything."""
+        self.assertEqual(self.store.trial["state"], "failed")
+        opens = lambda: [b["client_order_id"] for b in self.venue.posts if b["position_effect"] == "open"]
+        n, sent = len(self.venue.posts), len(opens())
+        for trial in (False, True):
+            self.begin(trial)
+            self.passes(3)
+            self.assertEqual(len(self.venue.posts), n)
+            self.assertEqual(self.bot.st["halt"]["kind"], "trial")
+        for trial in (False, True):  # the journal alone must hold the verdict; an orphan position may be closed
+            self.store.close()
+            os.remove(self.store.state_path)
+            self.begin(trial)
+            self.passes(3)
+            self.assertEqual(self.bot.st["halt"]["kind"], "trial")
+        self.assertEqual(len(opens()), sent)
+        self.assertEqual(len(set(opens())), 1)
+
+    def test_pass_then_build(self):
+        self.begin()
         self.passes(6)
         self.assertEqual(len(self.venue.posts), 1)
         self.assertAlmostEqual(self.gross(), 0.01, delta=0.001)
-        self.assertTrue(self.said("TRIAL matches"))
-        self.bot = self.start()
+        self.assertTrue(self.said("signature verified"))
+        self.assertEqual(self.store.trial["state"], "passed")
+        self.begin()  # --trial again: nothing more
+        self.passes(3)
+        self.assertEqual(len(self.venue.posts), 1)
+        self.begin(trial=False)
         self.passes(3)
         self.assertGreater(self.gross(), 2.7)
 
-    def test_any_deviation_latches(self):
-        spoil = {"fee": lambda: setattr(self.venue, "fee", B.dec("0.002")), "margin": lambda: setattr(self.venue, "mm", B.dec("0.2")),
-                 "receipt": lambda: setattr(self.venue, "receipts", False)}
-        for name, do in spoil.items():
+    def test_nothing_opens_without_a_trial(self):
+        self.begin(trial=False)
+        self.passes(5)
+        self.assertEqual(self.venue.posts, [])
+        self.assertTrue(self.said("no trial order has passed"))
+
+    def test_pending_is_on_disk_before_the_order_leaves(self):
+        seen = []
+
+        def look():
+            with open(self.store.path) as f:
+                last = json.loads(f.readlines()[-1])
+            seen.append((last["e"], last["id"], "trial" in last))
+
+        self.venue.on_post = look
+        self.begin()
+        self.passes(1)
+        self.assertEqual(seen[0], ("intent", "mf1.abcdef12.1", True))
+
+    def test_refused_limited_or_partial_fails_closed(self):
+        for fault in ("refuse", "429", "partial"):
+            with self.subTest(fault):
+                self.setUp()
+                self.venue.faults = [fault]
+                self.begin()
+                self.passes(3)
+                self.assertEqual(len(self.venue.posts), 1)
+                self.assert_closed_for_good()
+
+    def test_lost_answer_is_looked_up_not_sent_anew(self):
+        for fault in ("drop", "500"):
+            with self.subTest(fault):
+                self.setUp()
+                self.venue.faults = [fault]
+                self.begin()
+                self.passes(3)
+                self.assertEqual(self.store.trial["state"], "passed")
+                self.assertEqual(len(self.venue.orders), 1)
+                self.assertEqual(len(self.ids_sent()), 1)
+
+    def test_unknown_outcome_across_a_restart(self):
+        def down(cid):
+            raise ApiDown("orders")
+
+        self.venue.faults = ["drop"]
+        self.begin()
+        self.bot.ex.find = down
+        submit = self.bot.ex.submit
+        self.bot.ex.submit = lambda b: submit(b) if not self.venue.posts else ("unknown", "still down")
+        self.passes(1)
+        self.assertEqual(self.store.trial["state"], "pending")
+        for trial in (True, False):  # restarted while the lookup still fails: waits
+            self.begin(trial)
+            self.bot.ex.find = down
+            self.passes(2)
+            self.assertEqual((len(self.venue.posts), self.store.trial["state"]), (1, "pending"))
+        self.begin()
+        self.passes(2)
+        self.assertEqual(self.store.trial["state"], "passed")
+        self.assertEqual(len(self.venue.orders), 1)
+        self.assertEqual(len(self.ids_sent()), 1)
+
+    def test_request_that_never_arrived(self):
+        self.venue.faults = ["500-lost"] * 5
+        self.begin()
+        self.passes(6)
+        self.assertEqual(self.venue.orders, [])
+        self.assertIn("lost", self.store.trial["why"])
+        self.assert_closed_for_good()
+
+    def test_bad_receipts_and_figures(self):
+        def without(key):
+            return lambda r: {k: v for k, v in r.items() if k != key}
+
+        v = lambda **kw: [setattr(self.venue, k, x) for k, x in kw.items()]
+        cases = {
+            "other order": lambda: v(receipt_edit=lambda r: dict(r, order_id="o999")),
+            "other agent": lambda: v(receipt_edit=lambda r: dict(r, agent_id="someone")),
+            "other body": lambda: v(receipt_edit=lambda r: dict(r, body_hash="1" * 64)),
+            "text for a number": lambda: v(receipt_edit=lambda r: dict(r, seq=str(r["seq"]))),
+            "other sequence": lambda: v(receipt_edit=lambda r: dict(r, seq=r["seq"] + 1)),
+            "bad time": lambda: v(receipt_edit=lambda r: dict(r, server_time="yesterday")),
+            "old time": lambda: v(receipt_edit=lambda r: dict(r, server_time="2026-12-29T00:00:00.000000Z")),
+            "unknown key": lambda: v(receipt_edit=lambda r: dict(r, key_id="receipt-other")),
+            "changed after signing": lambda: v(receipt_break=lambda r: dict(r, commitment="f" * 64)),
+            "signature not base64": lambda: v(receipt_break=lambda r: dict(r, signature="*")),
+            "no signature": lambda: v(receipt_break=without("signature")),
+            "null receipt": lambda: v(receipt_break=lambda r: None),
+            "list receipt": lambda: v(receipt_break=lambda r: [1]),
+            "fee": lambda: v(fee=B.dec("0.002")),
+            "margin": lambda: v(mm=B.dec("0.2")),
+            "unusable fee field": lambda: v(order_reply={"fees": "n/a"}),
+        }
+        for name, do in cases.items():
             with self.subTest(name):
                 self.setUp()
                 do()
-                self.bot = self.start(trial=True)
+                self.begin()
                 self.passes(2)
-                self.assertEqual(self.bot.st["halt"]["kind"], "trial")
-                self.bot = self.start()  # latched: a normal start opens nothing either
-                self.passes(3)
-                self.assertEqual(len(self.venue.posts), 1)
+                self.assertEqual(len(self.venue.orders), 1)
+                self.assert_closed_for_good()
+
+    def test_unreadable_account_waits_instead_of_judging(self):
+        self.begin()
+        self.bot.ex.keys = lambda: (_ for _ in ()).throw(ApiDown("keys"))
+        self.passes(2)
+        self.assertEqual(self.store.trial["state"], "pending")
+        self.venue.domain = {"domain_equity": None}
+        self.begin()
+        self.passes(2)
+        self.assertEqual(self.store.trial["state"], "pending")
+        self.venue.domain = {}
+        self.passes(1)
+        self.assertEqual(self.store.trial["state"], "passed")
+        self.assertEqual(len(self.venue.orders), 1)
+
+    def test_adopt_allows_another_trial_but_no_build(self):
+        self.venue.faults = ["refuse"]
+        self.begin()
+        self.passes(2)
+        self.begin(trial=False)
+        self.bot.adopt()
+        self.passes(3)
+        self.assertEqual(len(self.venue.posts), 1)
+        self.clock.t += 600
+        self.begin()
+        self.passes(2)
+        self.assertEqual((len(self.venue.orders), self.store.trial["state"]), (1, "passed"))
+
+    def test_only_the_expected_paper_agent(self):
+        good = self.venue.me["agent"]
+        cases = {"handle": dict(good, handle="other"), "retired": dict(good, status="retired"), "old": dict(good, created_at="2026-12-01T00:00:00Z")}
+        for name, agent in cases.items():
+            with self.subTest(name):
+                self.venue.me = {"kind": "agent", "agent": agent}
+                self.begin()
+                self.assertRaises(Fatal, self.bot.run_once)
+        self.venue.me = {"kind": "owner", "owner": {}}
+        self.begin()
+        self.assertRaises(Fatal, self.bot.run_once)
+        self.venue.me = {"kind": "agent", "agent": good}
+        for reply in ({"starting_cash": "2500"}, {"currency": "EUR"}, {"agent_id": "other"}):
+            with self.subTest(reply):
+                self.venue.reply = reply
+                self.begin()
+                self.assertRaises(Fatal, self.bot.run_once)
+        self.venue.reply = {}
+        self.AGENT = {"handle": "fixture", "id": "id-in-another-receipt"}
+        self.begin()
+        self.assertRaises(Fatal, self.bot.run_once)
+        self.assertEqual(self.venue.posts, [])
 
 
 class Program(Case):
+    def test_other_venues_and_unnamed_agents_are_refused(self):
+        base = dict(os.environ, CT_API_KEY=KEY, RACE_COMMIT8="abcdef12", STATE_DIR=self.dir.name)
+        base.pop("PREDICTED_AGENT", None)
+        code = "import sys, trader.__main__ as m\nm.BIND = sys.argv[1]\nsys.exit(m.main([]))"
+        bind = os.path.join(self.dir.name, "bind.json")
+        with open(bind, "w") as f:
+            json.dump({"handle": "fixture", "order": {}, "receipt": {"agent_id": "a"}}, f)
+        for env, path, text in ((dict(PREDICTED_API_URL=self.venue.url), bind, "official paper venue"),
+                                (dict(PREDICTED_API_URL="https://api.predicted.gg.example.com"), bind, "official paper venue"),
+                                ({}, "no-such-file", "name the paper agent"), (dict(PREDICTED_AGENT="other"), bind, "different agents")):
+            r = subprocess.run([sys.executable, "-c", code, path], cwd=ROOT, env=dict(base, **env), capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(text, r.stderr)
+
     def test_missing_key(self):
         env = {k: v for k, v in os.environ.items() if k not in ("CT_API_KEY", "RACE_COMMIT8")}
         r = subprocess.run([sys.executable, "-m", "trader"], cwd=ROOT, env=env, capture_output=True, text=True)
@@ -895,13 +1078,13 @@ class Program(Case):
 
     def test_sigterm_saves_and_no_file_or_output_holds_the_key(self):
         self.store.close()
-        env = dict(os.environ, CT_API_KEY=KEY, RACE_COMMIT8="abcdef12", PREDICTED_API_URL=self.venue.url, STATE_DIR=self.dir.name)
+        env = dict(os.environ, CT_API_KEY=KEY, RACE_COMMIT8="abcdef12", PREDICTED_API_URL=self.venue.url, STATE_DIR=self.dir.name, PREDICTED_AGENT="fixture")
         code = ("import sys, trader.__main__ as m, tests.test_bot as t, tests.venue as v\n"
                 "class F:\n"
                 "    def __init__(s, coins): s.coins = coins\n"
                 "    def mids(s): return {'BTC': 50000.0}\n"
                 "    def history(s): return {}\n"
-                "m.Market = F\nsys.exit(m.main(['--live']))")
+                "m.Market, m.BIND = F, 'no-such-file'\nm.OFFICIAL = (%r,)\nsys.exit(m.main(['--live']))" % self.venue.url)
         for key, want in ((KEY, 0), ("wrong-secret-value", 3)):
             env["CT_API_KEY"] = key
             p = subprocess.Popen([sys.executable, "-c", code], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

@@ -126,7 +126,8 @@ def main():
     btc = {w: M.vol["BTC"][w] for w in {r[0] for r in tables[("equal", 1)]}}
     cuts = sorted(btc.values())
     third = [cuts[len(cuts) // 3], cuts[2 * len(cuts) // 3]]
-    out = {"target": a.target, "trade_start": a.trade_start, "skip_hours": skip,
+    out = {"status": "exploratory: overlapping windows, seen twice; shares of past windows, not chances of winning",
+           "target": a.target, "trade_start": a.trade_start, "skip_hours": skip,
            "data_until": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(M.time(M.n))),
            "btc_daily_vol_terciles": third, "btc_daily_vol_now": M.vol["BTC"][M.n - 1],
            "cash": {"score": -0.04, "p_target": 0.0, "p_positive": 0.0}, "rows": []}

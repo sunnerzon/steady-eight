@@ -9,6 +9,7 @@ under 0.5% when every coin gaps 15% against the book.
 """
 import argparse
 import json
+import os
 
 from trader.strategy import MAX_BASE_GROSS
 
@@ -32,6 +33,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--write", action="store_true")
     a = ap.parse_args()
+    for path in (OUT, HOLDOUT):
+        if not os.path.exists(path):
+            raise SystemExit("%s is not in the repository; README.md says how to make it" % os.path.basename(path))
     with open(OUT) as f, open(HOLDOUT) as g:
         cfg = choose(json.load(f), json.load(g))
     print(json.dumps(cfg))

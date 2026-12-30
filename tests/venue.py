@@ -1,4 +1,6 @@
 """A local HTTP server that behaves like predicted.gg's order interface, with faults on demand."""
+import base64
+import hashlib
 import json
 import threading
 import time
@@ -6,8 +8,35 @@ import urllib.parse
 from decimal import Decimal as D
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from trader import receipt as R
+
 KEY = "test-key-not-real"
 P = "-PERP.HYPERLIQUID"
+AGENT = "agent-fixture"
+
+
+class Signer:
+    """Ed25519 signing for a throwaway test key."""
+
+    def __init__(self, seed=b"test"):
+        h = hashlib.sha512(hashlib.sha256(seed).digest()).digest()
+        self.a = (int.from_bytes(h[:32], "little") & (2 ** 254 - 8)) | 2 ** 254
+        self.prefix, self.public = h[32:], self.encode(self.a)
+
+    @staticmethod
+    def encode(n):
+        x, y, z, _ = R._mul(n, R.BASE)
+        inv = pow(z, -1, R.P)
+        return (y * inv % R.P | (x * inv % R.P & 1) << 255).to_bytes(32, "little")
+
+    def sign(self, message):
+        r = int.from_bytes(hashlib.sha512(self.prefix + message).digest(), "little") % R.L
+        point = self.encode(r)
+        h = int.from_bytes(hashlib.sha512(point + self.public + message).digest(), "little")
+        return point + ((r + h * self.a) % R.L).to_bytes(32, "little")
+
+
+SIGNER = Signer()
 
 
 class Venue:
@@ -20,7 +49,11 @@ class Venue:
         self.faults, self.posts, self.down, self.mm, self.reply = [], [], False, D("0.1"), {}
         self.lock = threading.RLock()
         self.on_post, self.clock, self.position_reply, self.domain = lambda: None, time.time, {}, {}
-        self.fee, self.receipts = D("0.00045"), True
+        self.fee, self.receipts = D("0.00045"), {}
+        self.receipt_edit = lambda r: r    # before signing
+        self.receipt_break = lambda r: r   # after signing
+        self.me = {"kind": "agent", "agent": {"id": AGENT, "handle": "fixture", "status": "active", "created_at": "2026-12-29T00:00:00Z"}}
+        self.order_reply = {}
         self.margin = lambda: self.gross() * self.mm
         venue = self
 
@@ -116,8 +149,13 @@ class Venue:
             return self.post(body)
         if u.path == "/v1/account":
             same = {"maintenance_requirement": str(self.margin()), "buying_power": str(max(D(0), 5 * self.equity() - self.gross()))}
-            return 200, {"equity": str(self.equity()), "as_of": self.stamp(), **same, "domains": [
+            return 200, {"agent_id": AGENT, "starting_cash": "100000.00", "currency": "USD", "equity": str(self.equity()), "as_of": self.stamp(), **same, "domains": [
                 {"domain": "crypto_perp", "domain_equity": str(self.equity()), "in_session": True, **same, **self.domain}], **self.reply}
+        if u.path == "/v1/me":
+            return 200, self.me
+        if u.path == "/v1/log/keys":
+            return 200, {"items": [{"key_id": "receipt-test", "algorithm": "ed25519", "purpose": "receipt", "valid_from": "2026-12-21T00:00:00Z",
+                                    "public_key": base64.b64encode(SIGNER.public).decode()}]}
         if u.path == "/v1/positions":
             return 200, {"items": [{"symbol": s, "asset_class": "crypto", "qty": str(a), "avg_cost": str(c), "mark_price": str(self.prices[s]),
                                     "marked_at": self.stamp(), **self.position_reply}
@@ -125,7 +163,7 @@ class Venue:
         if u.path == "/v1/fills":
             return page(self.fills)
         if u.path == "/v1/orders":
-            return page([o for o in self.orders if q.get("client_order_id", o["client_order_id"]) == o["client_order_id"]])
+            return page([{**o, **self.order_reply} for o in self.orders if q.get("client_order_id", o["client_order_id"]) == o["client_order_id"]])
         if u.path.startswith("/v1/orders/"):
             o = next(o for o in self.orders if o["id"] == u.path.rsplit("/", 1)[1])
             if method == "DELETE":
@@ -137,6 +175,14 @@ class Venue:
                           "qty_increment": "0.0001", "min_qty": "0.0001"}) if s in self.prices else (404, {"code": "not_found", "message": "no"})
         return 404, {"code": "not_found", "message": "no"}
 
+    def receipt(self, order, body):
+        r = {"version": 1, "key_id": "receipt-test", "log_origin": "fixture/log", "agent_id": AGENT, "order_id": order["id"],
+             "client_order_id": body["client_order_id"], "seq": order["seq"], "event_seq": order["seq"],
+             "server_time": self.stamp()[:-1] + ".000000Z", "body_hash": hashlib.sha256(R.canonical(body)).hexdigest(), "commitment": "0" * 64}
+        r = self.receipt_edit(r)
+        signature = SIGNER.sign(b"copytrade-receipt-v1\n" + R.canonical(r))
+        return self.receipt_break(dict(r, signature=base64.b64encode(signature).decode()))
+
     def post(self, body):
         self.posts.append(body)
         self.on_post()
@@ -145,7 +191,7 @@ class Venue:
         if known:
             if known["sent"] != body:
                 return 409, {"code": "idempotency_conflict", "message": "different body"}
-            return 202, {"order": known, "receipt": {}}, [("Idempotent-Replayed", "true")]
+            return 202, {"order": known, "receipt": self.receipts[known["id"]]}, [("Idempotent-Replayed", "true")]
         if fault == "429":
             return 429, {"code": "rate_limited", "message": "slow down"}, [("Retry-After", "7")]
         if fault == "500-lost":
@@ -162,6 +208,7 @@ class Venue:
         self.seq += 1
         o = {"id": "o%d" % self.seq, "seq": self.seq, "status": "accepted", "filled_qty": "0", "fees": "0", "sent": body, **body}
         self.orders.append(o)
+        self.receipts[o["id"]] = self.receipt(o, body)
         if fault != "slow":
             if body["position_effect"] == "close":
                 qty = min(qty, abs(have))
@@ -175,4 +222,4 @@ class Venue:
             return None
         if fault == "500":
             return 500, {"code": "internal", "message": "oops"}
-        return 202, {"order": o, "receipt": {"order_id": o["id"], "client_order_id": o["client_order_id"], "signature": "fake"} if self.receipts else {}}
+        return 202, {"order": o, "receipt": self.receipts[o["id"]]}

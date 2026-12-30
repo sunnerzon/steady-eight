@@ -4,12 +4,14 @@ import time
 from decimal import ROUND_DOWN, Decimal
 
 from . import strategy as S
-from .exchange import FINAL, ApiDown
+from .exchange import FINAL, ApiDown, Fatal
 from .net import NetError
+from .receipt import problem
 from .scoring import DAY, split_edges
 from .store import TAG
 
 RACE_OPEN = 1798494840   # 2026-12-28T21:54:00Z
+GENESIS = 1798309800     # 2026-12-26T18:30:00Z, agents must be created at or after this
 RACE_END = 1799099640    # 2027-01-04T21:54:00Z
 SUFFIX = "-PERP.HYPERLIQUID"
 CYCLE = 30               # seconds between passes
@@ -31,11 +33,13 @@ def dec(x):
 
 class Bot:
     def __init__(self, exchange, market, store, settings, log, live, clock=time.time, sleep=time.sleep,
-                 race=(RACE_OPEN, RACE_END), unified=False, trial=False):
+                 race=(RACE_OPEN, RACE_END), unified=False, trial=False, trial_required=True, agent=None):
         self.ex, self.market, self.store, self.cfg, self.log, self.live = exchange, market, store, settings, log, live
         self.clock, self.sleep, self.race = clock, sleep, race
         self.unified = unified   # the operator has checked that one account equity backs every position
-        self.trial, self.trial_sent = trial, None
+        # opening for real takes a trial order on record that was checked and passed
+        self.trial, self.trial_required = trial, trial_required or trial
+        self.agent, self.agent_id = agent, None  # {"handle", "id"} this program may trade for
         self.edges = split_edges(*race)
         self.lens = [(b - a) / DAY for a, b in zip(self.edges, self.edges[1:])]
         self.instruments, self.mid, self.mid_at, self.sent_at = {}, {}, None, {}
@@ -101,6 +105,8 @@ class Bot:
             self.sent_at[cid] = self.clock()
             kind, info = self.ex.submit(it["body"])  # same id and same body every time
             if kind == "accepted":
+                if self.store.trial and self.store.trial["id"] == cid and self.ex.receipt:
+                    self.store.note_trial(receipt=self.ex.receipt)
                 return self.settle(cid, info)
             if kind == "limited":
                 self.quiet_until = self.clock() + info
@@ -218,6 +224,7 @@ class Bot:
 
     def adopt(self):
         """Operator's reset: rebuild the journal and ledger from the venue and lift a latched halt."""
+        self.identify()
         for o in self.ex.orders():
             if TAG.match(o["client_order_id"]):
                 if o["client_order_id"] not in self.store.intents:
@@ -225,6 +232,9 @@ class Bot:
                 self.store.outcome(o["client_order_id"], o["status"], o)
         self.st["ledger"] = {"cursor": 0, "qty": {}, "orders": {}, "fills": 0, "fees": "0"}
         self.st["halt"] = None
+        if self.store.trial and self.store.trial["state"] == "failed":
+            self.store.note_trial(state="cleared")
+            self.log("the failed trial is cleared; opening still takes a new one that passes")
         wrong = self.reconcile(self.ex.positions())
         self.log("adopted the venue's history: %s" % (wrong or "%d fills match" % self.st["ledger"]["fills"]))
 
@@ -273,6 +283,7 @@ class Bot:
         now = self.clock()
         fresh = self.refresh_mids(now)
         try:
+            self.identify()
             alive = self.step(now, fresh)
         except (ApiDown, ArithmeticError, KeyError, TypeError, ValueError) as e:
             if not isinstance(e, ApiDown):  # an answer that is not what the contract says
@@ -287,6 +298,25 @@ class Bot:
             self.api_bad_since = None
         self.store.save(self.st)
         return alive
+
+    def identify(self):
+        """Once per start, before anything else: the key must belong to the paper agent named beforehand."""
+        if not self.agent or self.agent_id:
+            return
+        me, account = self.ex.me(), self.ex.account()
+        a = me.get("agent") if me.get("kind") == "agent" and isinstance(me.get("agent"), dict) else {}
+        wrong = [what for what, bad in (
+            ("the key is not an agent's", not a.get("id")),
+            ("it is another agent than expected", a.get("handle") != self.agent["handle"] or self.agent.get("id") not in (None, a.get("id"))),
+            ("the agent is not active", a.get("status") != "active"),
+            ("the agent is older than this contest allows", not a.get("created_at") or parse_time(a["created_at"]) < GENESIS),
+            ("the account is another agent's", account.get("agent_id") != a.get("id")),
+            ("it is not a 100,000 USD paper account", number(account.get("starting_cash")) != 100000 or account.get("currency") != "USD"),
+        ) if bad]
+        if wrong:
+            raise Fatal("refusing to run: " + "; ".join(wrong))
+        self.agent_id = a["id"]
+        self.log("this is the expected paper agent")
 
     def step(self, now, fresh):
         st = self.st
@@ -308,6 +338,8 @@ class Bot:
                 positions = self.ex.positions()
             if wrong:
                 self.halt("reconciliation", wrong, latched=True, flatten=True)
+            else:
+                self.check_trial()
         equity, unmarked = self.equity(account, positions)
         last = st["last_equity"]
         if last and abs(equity / last - 1) > 0.03:  # one odd reading must not move the peak or end the day
@@ -494,8 +526,12 @@ class Bot:
         if reduce_only or self.st["halt"] or not fresh or self.refused >= 5 and not self.cool_off(now):
             return
         view, slot = None, self.st["decided"]
-        if self.trial_sent and self.live:
-            return self.check_trial()
+        if self.live and self.trial_required:
+            state = self.store.trial and self.store.trial["state"]
+            if self.trial and state not in (None, "cleared"):
+                return self.no_open("the trial order has been sent (%s); this run opens nothing more" % state)
+            if not self.trial and state != "passed":
+                return self.no_open("no trial order has passed its checks (%s): run --live --trial first" % (state or "none sent"))
         for s, step in opens:
             coin = s[:-len(SUFFIX)]
             while not self.stopping:
@@ -555,10 +591,9 @@ class Bot:
                 if qty < dec(self.instruments[s]["min_qty"]) or float(qty) * price < 0.0025 * view["equity"]:
                     break
                 order = self.place(s, "buy" if want > 0 else "sell", qty, close=False,
-                                   note={"slot": slot, "goal": goal[s], "top_up": top_up, "short": short})
-                if self.trial and order:
-                    self.trial_sent = {"order": order, "coin": coin, "add": float(order["filled_qty"]) * price, "view": view,
-                                       "receipt": self.ex.receipt}
+                                   note={"slot": slot, "goal": goal[s], "top_up": top_up, "short": short,
+                                         **({"trial": {"coin": coin, "book": view["book"], "factor": view["factor"], "equity": view["equity"]}} if self.trial else {})})
+                if self.trial:
                     return self.check_trial()
                 if self.live:
                     if not order or order["status"] != "filled":
@@ -569,38 +604,62 @@ class Bot:
                     view["equity"] -= float(qty) * price * S.OPEN_COST
 
     def check_trial(self):
-        """Hold the one small order against the forecast. Opens nothing more in this run; a miss is latched."""
-        t = self.trial_sent
-        if t.get("checked"):
+        """Judge the one trial order on record, also after a restart. Never sends another.
+
+        Passing takes a full fill, a genuine receipt, and fee, margin and equity as forecast. What cannot
+        be read yet leaves it pending, with nothing opened; anything wrong fails it for good."""
+        t = self.store.trial
+        if not t or t["state"] == "failed":
+            if t:
+                self.halt("trial", t.get("why", "failed"), latched=True)
             return
-        o, r, before = t["order"], t["receipt"] if isinstance(t["receipt"], dict) else {}, t["view"]
-        view, why = self.margin_view()
-        t["checked"], miss = True, []
+        if t["state"] != "pending":
+            return
+        it = self.store.intents[t["id"]]
+        if it["status"] not in FINAL and it["status"] not in ("refused", "lost"):
+            return  # outcome unknown: resolve() asks for this id on every pass
+        if it["status"] != "filled":
+            return self.judge(["order %s %s" % (it["status"], it.get("reason") or "")])
+        try:
+            order = self.ex.find(t["id"])
+            if order and not t.get("receipt"):
+                # the answer was lost: the venue repeats it for the same id and body, no second order
+                kind, again = self.ex.submit(it["body"])
+                if kind == "unknown" or kind == "limited":
+                    return self.no_open("waiting for the trial order's receipt")
+                if kind == "accepted" and again["id"] == order["id"] and self.ex.receipt:
+                    self.store.note_trial(receipt=self.ex.receipt)
+            keys = self.ex.keys()
+            view, why = self.margin_view()
+        except ApiDown as e:
+            return self.no_open("the trial cannot be judged yet: %s" % e)
+        if not order:
+            return self.judge(["the venue no longer knows the order"])
         if not view:
-            miss.append("the account cannot be read back: " + why)
-        value = float(o["filled_qty"]) * float(o.get("avg_fill_price") or 0)
-        fee = 1e4 * float(o["fees"]) / value if value else math.inf
-        book = dict(before["book"])
-        book[t["coin"]] = book.get(t["coin"], 0.0) + t["add"]
-        margin = before["factor"] * S.modelled_maintenance(book, before["tiers"])
-        got = view["required"] if view else math.nan
-        backing = view["equity"] if view else math.nan
-        if o["status"] != "filled":
-            miss.append("order " + o["status"])
-        if not fee <= 9:
-            miss.append("fee above 9 bp")
-        if not got <= 1.25 * margin:
-            miss.append("maintenance over 1.25 times the forecast")
-        if not backing >= 0.97 * before["equity"]:
-            miss.append("equity behind the position fell by over 3%")
-        if r.get("order_id") != o["id"] or r.get("client_order_id") != o["client_order_id"] or not r.get("signature"):
-            miss.append("no matching receipt")
-        self.log("TRIAL %s: fee %.2f bp (4.5 expected); maintenance %.2f USD (%.2f forecast); equity %.2f before, %.2f after; receipt %s" % (
-            o["client_order_id"], fee, got, margin, before["equity"], backing, r.get("order_id", "missing")))
+            return self.no_open("the trial cannot be judged yet: " + why)
+        qty, price, fees = (number(order.get(k)) for k in ("filled_qty", "avg_fill_price", "fees"))
+        if order.get("status") != "filled" or not qty or qty <= 0 or not price or price <= 0 or fees is None or fees < 0:
+            return self.judge(["the order's fill or fee fields are not usable"])
+        fee, book = 1e4 * fees / (qty * price), dict(t["book"])
+        book[t["coin"]] = book.get(t["coin"], 0.0) + qty * price
+        margin = t["factor"] * S.modelled_maintenance(book, view["tiers"])
+        false = problem(t.get("receipt"), it["body"], order, self.agent_id, keys, it["t"], parse_time)
+        self.log("TRIAL %s: fee %.2f bp (4.5 expected); maintenance %.2f USD (%.2f forecast); equity %.2f before, %.2f now; receipt: %s" % (
+            t["id"], fee, view["required"], margin, t["equity"], view["equity"], false or "signature verified"))
+        self.judge([what for what, bad in (
+            ("fee above 9 bp", fee > 9),
+            ("maintenance over 1.25 times the forecast", not view["required"] <= 1.25 * margin),
+            ("equity behind the position fell by over 3%", not view["equity"] >= 0.97 * t["equity"]),
+            (false, false)) if bad])
+
+    def judge(self, miss):
+        why = "; ".join(miss)
+        self.store.note_trial(state="failed" if miss else "passed", why=why)
         if miss:
-            self.halt("trial", "; ".join(miss), latched=True)
+            self.log("TRIAL failed: " + why)
+            self.halt("trial", why, latched=True)
         else:
-            self.log("TRIAL matches the forecast. Nothing more is opened in this run; the signature itself was not verified")
+            self.log("TRIAL passed. Start again without --trial to build the full position")
 
     def backing(self, account):
         """(equity, maintenance requirement, buying power) behind the perpetuals; None for what is unknown.

@@ -10,7 +10,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.parse
 
 from .bot import Bot
 from .exchange import Exchange, Fatal
@@ -18,6 +17,9 @@ from .market import Market
 from .paper import PaperExchange
 from .store import Store
 from .strategy import MAX_BASE_GROSS
+
+OFFICIAL = ("https://api.predicted.gg", "https://predicted.gg")  # the paper venue; nothing else is spoken to
+BIND = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "PREDICTED.json")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -33,6 +35,24 @@ def make_log(path, secret):
         out.write(line + "\n")
         out.flush()
     return log
+
+
+def expected_agent():
+    """The one agent this program may act for: named by PREDICTED_AGENT, by PREDICTED.json, or by both alike."""
+    named, bound = os.environ.get("PREDICTED_AGENT", ""), {}
+    if os.path.exists(BIND):
+        try:
+            with open(BIND, encoding="utf-8") as f:
+                bound = json.load(f)
+            bound = {"handle": bound.get("handle"), "id": (bound.get("receipt") or {}).get("agent_id")}
+        except (ValueError, AttributeError):
+            sys.exit("PREDICTED.json is not readable")
+    if named and bound.get("handle") and named != bound["handle"]:
+        sys.exit("PREDICTED_AGENT and PREDICTED.json name different agents")
+    handle = named or bound.get("handle")
+    if not handle:
+        sys.exit("name the paper agent: set PREDICTED_AGENT to its handle, or add PREDICTED.json")
+    return {"handle": handle, "id": bound.get("id")}
 
 
 def main(argv=None):
@@ -53,6 +73,7 @@ def main(argv=None):
         cfg["target"] = float(os.environ["TARGET_SCORE"])
     if not 0 < cfg["gross"] <= MAX_BASE_GROSS:
         sys.exit("settings.json: base gross must be over 0 and at most %s" % MAX_BASE_GROSS)
+    agent = None
     base = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg")
     key, commit8 = os.environ.pop("CT_API_KEY", ""), os.environ.get("RACE_COMMIT8", "")
     if not a.paper_account:
@@ -61,9 +82,9 @@ def main(argv=None):
             sys.exit("missing environment variable: " + ", ".join(missing))
         if not re.fullmatch(r"[0-9a-f]{8}", commit8):
             sys.exit("RACE_COMMIT8 must be the first 8 hex digits of the submitted commit")
-        u = urllib.parse.urlsplit(base)
-        if u.scheme != "https" and u.hostname not in ("127.0.0.1", "localhost"):
-            sys.exit("PREDICTED_API_URL must be https")
+        if base.rstrip("/") not in OFFICIAL:
+            sys.exit("PREDICTED_API_URL must be the official paper venue: " + OFFICIAL[0])
+        agent = expected_agent()
     state = os.environ.get("STATE_DIR", "state")
     market = Market(cfg["coins"])
     if a.paper_account:
@@ -76,7 +97,8 @@ def main(argv=None):
     log = make_log(os.path.join(state, "bot.log"), key)
     log("start: %s, state in %s, %s" % (mode, state, {k: cfg[k] for k in ("strategy", "param", "adaptive", "gross", "target")}))
     bot = Bot(exchange, market, store, cfg, log, live=a.live or bool(a.paper_account),
-              unified=os.environ.get("UNIFIED_LEDGER") == "verified", trial=a.trial)
+              unified=os.environ.get("UNIFIED_LEDGER") == "verified", trial=a.trial, trial_required=not a.paper_account,
+              agent=agent)
     stop = threading.Event()
 
     def ask(*_):

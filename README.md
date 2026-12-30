@@ -1,5 +1,11 @@
 # 预测周交易程序（predicted-crypto-week-02）
 
+[![make.fun · predicted-crypto-week-02](https://make.fun/badge/predicted-crypto-week-02.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![rank](https://make.fun/badge/predicted-crypto-week-02/OWNER/REPO/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![reward](https://make.fun/badge/predicted-crypto-week-02/OWNER/REPO/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+
+参赛作品，比赛页面：[predicted-crypto-week-02](https://make.fun/bounty/predicted-crypto-week-02)。
+
 在 predicted.gg 模拟盘上无人值守交易 Hyperliquid 永续合约的程序，只用 Python 标准库（3.13+）。全程没有真钱。
 
 ## 先说结论
@@ -54,7 +60,7 @@
 
 以上限制只管开仓。减仓和平仓不受盘口、补单次数、分级表、分域数据或未知开仓单的影响，只遵守接口的 `Retry-After`；同一币有一笔结果未知的平仓单时，先等它查清。
 
-**首笔的边界：** 空仓时接口报的维持保证金是 0，没有数字可对照，第一笔只能按公开分级表估算，而 predicted.gg 是否照此计算未验证。这笔最多为权益的 24%，即使实际要求是估算的数倍也远离强平；从第二笔起改用接口实际数字校正。建议先用下面的 `--trial` 把首笔缩到 1%。
+**首笔的边界：** 空仓时接口报的维持保证金是 0，没有数字可对照，第一笔只能按公开分级表估算，而 predicted.gg 是否照此计算未验证。这笔最多为权益的 24%，即使实际要求是估算的数倍也远离强平；从第二笔起改用接口实际数字校正。所以真正上线的首笔必须是下面的 `--trial` 试单，只有约 1%。
 
 ### 停机
 
@@ -82,13 +88,24 @@ python3 -B -m trader --paper-account 100000   # 不需要密钥：真实行情�
 python3 -B -m trader --live --trial
 ```
 
-只发一笔约 1% 权益的开仓单，然后把实际手续费、维持保证金、权益和回执与预测对照，写进日志，本次运行不再开仓。手续费超过 9 个基点、保证金超过预测 1.25 倍、权益少 3% 以上、回执缺失或不符、对账异常，任何一条都会锁定停止增仓，普通启动也不会解除；查清后用 `--adopt` 解锁。对得上就去掉 `--trial` 重启，正常建仓。程序不验证回执的签名，要另行核对。普通运行只按实际保证金收紧仓位，不做这组对照。
+**没有通过的试单，普通 `--live` 不会开任何仓。** 试单只发一笔约 1% 权益的开仓单，本次运行不再开仓。
+
+- 发送前，订单编号和“待定”状态先一起写进订单日志。没收到回复就按同一编号查询，重启也不会另发一笔；删掉 `state.json` 也不影响这个判断。
+- 全部通过才算数：完整成交、逐笔对账、手续费不超过 9 个基点、维持保证金不超过预测的 1.25 倍、权益没少 3% 以上、回执属于这笔订单和这个 agent，并用接口公布的公钥验过 Ed25519 签名。
+- 被拒、429、部分成交、编号查无此单、任何字段缺失或非法，都判失败并锁定，重启不解除。账户或公钥暂时读不到则继续等待，不开仓。
+- 查清原因后，用 `--adopt` 清掉失败记录，再跑一次试单；清掉记录本身不会放行建仓。
+- 通过后去掉 `--trial` 重启，正常建仓。
+
+程序不核对回执在公开日志里的包含证明（`/v1/log/proof`），要另行核对。
+
+每次启动都先核对身份：接口地址必须是官方模拟端点；密钥必须属于事先指定的 agent，状态正常、在本场允许的时间后创建、起始资金为 10 万美元模拟金。不符就拒绝运行，不下单。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `CT_API_KEY` | 必填 | agent 密钥 |
 | `RACE_COMMIT8` | 必填 | 订单标签 `mf1.<commit8>.<n>` |
-| `PREDICTED_API_URL` | `https://api.predicted.gg` | |
+| `PREDICTED_AGENT` | `PREDICTED.json` 里的 handle | 只允许为这个 agent 交易；两处都有时必须一致，都没有就拒绝启动 |
+| `PREDICTED_API_URL` | `https://api.predicted.gg` | 只接受官方模拟端点 |
 | `STATE_DIR` | `state` | 订单日志、状态、运行日志；重启必须用同一目录 |
 | `UNIFIED_LEDGER` | 不设 | 设为 `verified` 表示已人工核实统一账本，见“每笔开仓前的检查” |
 | `TARGET_SCORE` | `trader/settings.json` 里的 6 | 立即改变各项上限和风险倍数，不改基础敞口 |
@@ -97,7 +114,7 @@ python3 -B -m trader --live --trial
 - 状态目录丢失时程序会停机而不是猜；确认账户无误后运行 `python3 -B -m trader --live --adopt`，从接口重建记录。
 - 收到 SIGTERM 会存好状态再退出，持仓保留。
 
-参赛入口 `main.py` 只把 `PREDICTED.json` 原样复制到 `/output/`。**`PREDICTED.json` 目前不在仓库里**，由作者另行生成后放进根目录。
+参赛入口 `main.py` 只把根目录的 `PREDICTED.json` 原样复制到 `/output/`。这个文件是绑定回执，由作者在开发会话之外按官方流程生成并提交；没有它入口会报错，参赛提交也无效。
 
 ## 换目标分或推迟开始
 
@@ -107,11 +124,36 @@ python3 -B -m backtest.run --trade-start 2026-12-31T06:00:00Z --target 4     # 4
 python3 -B -m backtest.select --write        # 写入 trader/settings.json
 ```
 
-`select` 不重选策略和风险方式，它们由留出测试定死；只按新目标重选 1 到 3 倍的基础敞口。
+`select` 不重选策略和风险方式，它们由留出测试定死；只按新目标重选 1 到 3 倍的基础敞口。它要读两个不在仓库里的结果文件，先按下一节生成。
+
+## 回测证据与重现
+
+两个原始结果文件是生成数据，不放在仓库当前版本里；程序运行和测试都不需要它们。原样保留在下列提交中，行数和内容没有改动：
+
+| 文件 | SHA-256 | 证据提交 | 行数 |
+|---|---|---|---|
+| `backtest/holdout.json` | `d84395a3c903e5e0e8fd272313aa33aac7e1ab9b38f303b4984aa444dbfaaca8` | `346d532` | 11082 |
+| `backtest/results.json` | `8a247144bdc8c0162283d3a89a5829933f09ff7adf9f26509bd25a5f4f1c2df3` | `346d532` | 1948 |
+
+```
+git show 346d532:backtest/holdout.json | sha256sum      # 核对原件
+
+# 留出测试：Binance U 本位永续，2019-09-01 起，截止 2023-01-01
+BACKTEST_DATA=/tmp/holdout python3 -B -m backtest.holdout --fetch
+BACKTEST_DATA=/tmp/holdout python3 -B -m backtest.holdout --run          # 写出 holdout.json；已存在就拒绝
+
+# 探索性滚动回测：2023-01-01 起，截止 2026-12-30T06:00Z
+python3 -B -m backtest.fetch --until 2026-12-30T06:00:00Z
+python3 -B -m backtest.run --trade-start 2026-12-30T18:00:00Z --target 6  # 写出 results.json
+```
+
+冻结参数（都写在 `backtest/holdout.py` 和 `backtest/sim.py` 里）：基础敞口 3 倍，目标 6 分，空仓 45 小时，动量为 4 小时 K 线回看 84 根，币数 8，单边手续费 4.5 基点加滑点 3 基点，强平缓冲 17%，跳空 15%，名义显著性 0.05，“不差于”容差 2%。
+
+**没有重跑过，所以重跑能否逐字节一致未验证。** `results.json` 生成后还删过两个误差字段并加了一行说明，`run.py` 已改成直接写出这种格式。
 
 ## 证据一：一次性留出测试（决定策略）
 
-结果在 `backtest/holdout.json`，含每周每格的得分和逐日收益；规则写在 `backtest/holdout.py` 开头，在下载数据之前已提交（commit `e37c2ef`），只跑了一次，之后没有调参。
+原始结果 `holdout.json` 含每周每格的得分和逐日收益；规则写在 `backtest/holdout.py` 开头，在下载数据之前已提交（commit `e37c2ef`），只跑了一次，之后没有调参。
 
 - 数据：Binance U 本位永续 1 小时 K 线和资金费，2023 年以前，15 个当时已上市的币。此前所有研究只用过 2023-01-01 以后的数据。
 - 146 个比赛周，首周 2020-03-09 开始，末周 2022-12-26 结束，互不重叠、首尾相接。相邻的周行情相关，不是独立样本。
@@ -203,4 +245,4 @@ python3 -B -m backtest.select --write        # 写入 trader/settings.json
 
 ## 测试
 
-`python3 -B -m unittest`：96 项，含开仓前保证金与盘口检查、补单次数、计分公式、选择规则、部分成交、拒单、429、超时、5xx、发送途中强行结束进程、停机与恢复、密钥不外泄。`-B` 让 Python 不留缓存目录。
+`python3 -B -m unittest`：110 项，不联网，也不需要回测结果文件。含试单状态与回执验签、身份核对、开仓前保证金与盘口检查、补单次数、计分公式、选择规则、部分成交、拒单、429、超时、5xx、发送途中强行结束进程、停机与恢复、密钥不外泄。`-B` 让 Python 不留缓存目录。

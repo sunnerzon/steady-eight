@@ -56,6 +56,12 @@ class Exchange:
     def account(self):
         return self._get("/v1/account")
 
+    def me(self):
+        return self._get("/v1/me")
+
+    def keys(self):
+        return self._get("/v1/log/keys")["items"]
+
     def positions(self):
         return self._get("/v1/positions")["items"]
 

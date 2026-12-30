@@ -9,3 +9,5 @@ transcripts*/
 __pycache__/
 data/
 state/
+backtest/holdout.json
+backtest/results.json
